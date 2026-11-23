@@ -1,0 +1,83 @@
+Visualization Manager:
+  Class: ""
+  Displays:
+    - Class: rviz_default_plugins/PointCloud2
+      Name: Indoor map
+      Enabled: true
+      Style: Points
+      Size (Pixels): 2
+      Color Transformer: FlatColor
+      Flat Color: 200; 210; 220
+      Topic:
+        Value: /localization/map
+        Reliability Policy: Reliable
+        Durability Policy: Transient Local
+        History Policy: Keep Last
+        Depth: 1
+      Value: true
+    - Class: rviz_default_plugins/Path
+      Name: FAST-LIO (aligned at start)
+      Enabled: true
+      Color: 85; 165; 255
+      Line Style: Billboards
+      Line Width: 0.035
+      Buffer Length: 1
+      Topic:
+        Value: /localization/path_fastlio
+        Reliability Policy: Reliable
+        Durability Policy: Transient Local
+      Value: true
+    - Class: rviz_default_plugins/Path
+      Name: Vehicle model
+      Enabled: true
+      Color: 255; 169; 61
+      Line Style: Billboards
+      Line Width: 0.035
+      Buffer Length: 1
+      Topic:
+        Value: /localization/path_vehicle
+        Reliability Policy: Reliable
+        Durability Policy: Transient Local
+      Value: true
+    - Class: rviz_default_plugins/Path
+      Name: GICP + EKF
+      Enabled: true
+      Color: 65; 228; 136
+      Line Style: Billboards
+      Line Width: 0.035
+      Buffer Length: 1
+      Topic:
+        Value: /localization/path_fused
+        Reliability Policy: Reliable
+        Durability Policy: Transient Local
+      Value: true
+    - Class: rviz_default_plugins/Odometry
+      Name: Aligned vehicle pose
+      Enabled: true
+      Keep: 1
+      Shape:
+        Value: Arrow
+        Color: 40; 215; 130
+      Covariance:
+        Value: false
+      Topic:
+        Value: /localization/odom
+        Reliability Policy: Reliable
+        Durability Policy: Volatile
+        History Policy: Keep Last
+        Depth: 5
+      Value: true
+  Enabled: true
+  Global Options:
+    Fixed Frame: indoor_map
+  Tools:
+    - Class: rviz_default_plugins/MoveCamera
+    - Class: rviz_default_plugins/SetInitialPose
+      Topic:
+        Value: /initialpose
+  Views:
+    Current:
+      Class: rviz_default_plugins/TopDownOrtho
+      Scale: 30
+      Target Frame: <Fixed Frame>
+  Value: true

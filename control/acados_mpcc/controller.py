@@ -16,6 +16,8 @@ from acados_template import AcadosModel, AcadosOcp, AcadosOcpSolver
 from .model import INPUT_SCALE, configured_rhs, configured_rk4, increment_limits
 from .actuator_model import layout as actuator_layout, augmented_step
 
+ROLLING_SPEED_MPS = .2  # Lower bound used by the rolling-start Slash model.
+
 
 def default_config():
     path = find_workspace(__file__) / 'src/aac_2026/control/acados_mpcc/config/acados_mpcc.yaml'
@@ -28,7 +30,7 @@ def state_bounds(track, config):
     upper = np.r_[center.max(axis=0) + 3, 6*np.pi, 4., 2., 7., track.length+5, 1., .35, config['progress_speed_max']]
     if config.get('model') == 'slash_58276_74':
         p = config['model_parameters']
-        lower[3] = .2
+        lower[3] = 0. if config.get('standing_start') else ROLLING_SPEED_MPS
         upper[3] = config.get('speed_max', 4.)
         lower[7] = -1.
         lower[8], upper[8] = -p['steering_limit'], p['steering_limit']
@@ -157,16 +159,25 @@ class Controller:
 
     def initialize(self, state, previous_input, actuator_state=None):
         """Centerline warm start; measured augmented state remains exact."""
-        progress = state[6] + np.arange(self.n+1)*self.config['dt']*state[3]
+        times = np.arange(self.n+1) * self.config['dt']
+        speed = state[3]
+        progress = state[6] + times * speed
+        launching = self.config.get('standing_start') and speed < ROLLING_SPEED_MPS
+        if launching:
+            # Seed 1 m/s² along the local track so a stopped car sees the upcoming bend.
+            speed = np.minimum(speed + 1.0 * times, self.config['speed_max'])
+            progress[1:] = state[6] + np.cumsum((speed[:-1] + speed[1:]) * .5 * self.config['dt'])
         reference = self.track.reference(progress)
         yaw = np.unwrap(reference['yaw'])
         yaw += 2*np.pi*round((state[2]-yaw[0])/(2*np.pi))
         self.prediction = np.zeros((self.n+1, len(self.scale)))
         self.prediction[:, :2] = reference['center']
         self.prediction[:, 2] = yaw
-        self.prediction[:, 3] = state[3]
+        self.prediction[:, 3] = speed
         self.prediction[:, 6] = progress
         self.prediction[:, 7:10] = previous_input
+        if launching:
+            self.prediction[1:, 9] = speed[1:]
         if len(self.scale) > 10:
             if actuator_state is None:
                 raise ValueError('Actuator-aware control requires the current actuator state')
@@ -174,16 +185,19 @@ class Controller:
         self.prediction[0, :10] = np.r_[state, previous_input]
         self.increments = np.zeros((self.n, 3))
 
-    def shift_prediction(self):
-        terminal = self.prediction[-1].copy()
-        self.prediction[:-1] = self.prediction[1:]
-        if self.config.get('actuator_prediction') is not None:
-            self.prediction[-1] = augmented_step(terminal, terminal[7:10], self.config)
-        else:
-            self.prediction[-1, :7] = configured_rk4(terminal[:7], terminal[7:], self.config)
-            self.prediction[-1, 7:] = terminal[7:]
-        self.increments[:-1] = self.increments[1:]
-        self.increments[-1] = 0.
+    def shift_prediction(self, steps=1):
+        if not 1 <= steps <= self.n:
+            raise ValueError("Warm-start shift must fit the prediction horizon")
+        self.prediction[:-steps] = self.prediction[steps:]
+        self.increments[:-steps] = self.increments[steps:]
+        self.increments[-steps:] = 0.
+        for stage in range(self.n + 1 - steps, self.n + 1):
+            terminal = self.prediction[stage - 1]
+            if self.config.get('actuator_prediction') is not None:
+                self.prediction[stage] = augmented_step(terminal, terminal[7:10], self.config)
+            else:
+                self.prediction[stage, :7] = configured_rk4(terminal[:7], terminal[7:], self.config)
+                self.prediction[stage, 7:] = terminal[7:]
 
     def solve(self, state, previous_input, shift=True, actuator_state=None):
         start = time.perf_counter()

@@ -30,7 +30,8 @@ class JetsonTmuxpTests(unittest.TestCase):
                         AAC_INITIAL_BASE_POSE='[0, 0, 0, 0, 0, 0]',
                         AAC_RUN_MODE='prepare', CALL_LOG=str(self.calls),
                         AAC_RUN_DIR=str(self.root/'run'), STOP_WAIT_SECONDS='0')
-        for key in ['AAC_CONTROL_START', 'AAC_VEHICLE_START', 'TMUX', 'TMUX_PANE']:
+        for key in ['AAC_CONTROL_START', 'AAC_VEHICLE_START', 'AAC_VESC_CAN_SETUP', 'AAC_RECORD_RUN', 'AAC_ODOM_FUSION',
+                    'TMUX', 'TMUX_PANE']:
             self.env.pop(key, None)
         for path in ['ros.bash', 'install/lidar/setup.bash', 'install/manual/setup.bash',
                      'live_indoor/install/local_setup.bash', 'live_indoor/msg-install/local_setup.bash',
@@ -82,8 +83,8 @@ class JetsonTmuxpTests(unittest.TestCase):
         self.assertFalse(any(c['name']=='tmuxp' for c in self.read_calls()))
         self.assertFalse((self.live/'runs').exists())
 
-    def test_prepare_check_rejects_empty_nonfinite_and_wrong_shape_seed(self):
-        for pose in ['', '[0,0,0]', '[0,0,0,0,0,NaN]', '[true,0,0,0,0,0]']:
+    def test_prepare_check_rejects_obsolete_auto_nonfinite_and_wrong_shape_seed(self):
+        for pose in ['auto', '[0,0,0]', '[0,0,0,0,0,NaN]', '[true,0,0,0,0,0]']:
             with self.subTest(pose=pose):
                 result = self.run_script(AAC/'start.sh', 'check', 'prepare', AAC_INITIAL_BASE_POSE=pose)
                 self.assertNotEqual(result.returncode, 0)
@@ -96,11 +97,19 @@ class JetsonTmuxpTests(unittest.TestCase):
         self.assertFalse(any(c['name'] in ['ros2', 'tmuxp'] for c in self.read_calls()))
         self.assertFalse((self.live/'runs').exists())
 
-    def test_auto_initialization_launches_without_a_numeric_seed(self):
+    def test_rviz_is_the_default_seed_and_does_not_require_an_occupancy_grid(self):
         (self.root/'run').mkdir()
-        result = self.run_script(RUNNER, 'localization', AAC_INITIAL_BASE_POSE='auto')
+        self.env.pop('AAC_INITIAL_BASE_POSE')
+        (self.live/'map/occupancy.yaml').unlink()
+        result = self.run_script(RUNNER, 'localization')
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertIn('initial_base_pose:=auto', self.read_calls()[0]['args'])
+        self.assertIn('initial_base_pose:=rviz', self.read_calls()[0]['args'])
+
+    def test_explicit_numeric_seed_reaches_the_localizer(self):
+        (self.root/'run').mkdir()
+        result = self.run_script(RUNNER, 'localization', AAC_INITIAL_BASE_POSE='[2,3,-1,0,0,1.5]')
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('initial_base_pose:=[2.0,3.0,-1.0,0.0,0.0,1.5]', self.read_calls()[0]['args'])
 
     def test_prepare_uses_live_config_and_new_recording_directory(self):
         result = self.run_script(AAC/'start.sh', 'prepare', '-d')
@@ -154,28 +163,93 @@ class JetsonTmuxpTests(unittest.TestCase):
         calls = [c for c in self.read_calls() if c['name'].endswith(' start')]
         self.assertEqual([c['domain'] for c in calls], ['43', '43'])
 
-    def test_builtin_autonomy_defaults_to_preview_commands(self):
+    def indoor_autonomy_env(self):
         (self.root/'run').mkdir()
         manual_path = self.root/'src/aac_2026/system/f1tenth_manual/config/manual.car.yaml'
         manual_path.write_text("""
 /vesc/vesc_driver:
-  ros__parameters: {speed_min: -10000.0, speed_max: 10000.0, servo_min: 0.2, servo_max: 0.8}
+  ros__parameters: {port: /dev/null, speed_min: -10000.0, speed_max: 10000.0,
+                    servo_min: 0.2, servo_max: 0.8}
 /vesc/ackermann_to_vesc:
   ros__parameters: {speed_to_erpm_gain: -4614.0, speed_to_erpm_offset: 0.0,
                     steering_angle_to_servo_gain: 1.0, steering_angle_to_servo_offset: 0.46}
 /manual_control:
   ros__parameters: {arm_button: 2, stop_button: 1, deadman_button: 5}
 """)
-        env = {'AAC_RUN_MODE': 'autonomy',
-               'AAC_AUTONOMY_PROFILE': str(AAC/'system/f1tenth/config/agx/indoor_drive.yaml'),
-               'AAC_AUTONOMY_HARDWARE': '0'}
+        return {'AAC_RUN_MODE': 'autonomy',
+                'AAC_AUTONOMY_PROFILE': str(AAC/'system/f1tenth/config/agx/indoor_drive.yaml'),
+                'AAC_AUTONOMY_HARDWARE': '0'}
+
+    def test_builtin_autonomy_defaults_to_preview_commands(self):
+        env = self.indoor_autonomy_env()
         for component in ['vehicle', 'controller']:
             result = self.run_script(RUNNER, component, **env)
             self.assertEqual(result.returncode, 0, result.stderr)
         vehicle, controller = self.read_calls()
         self.assertIn('hardware:=false', vehicle['args'])
         self.assertIn('drive_speed_limit:=2.2', controller['args'])
+        self.assertIn(f'drive_min_start_speed:={900 / 3793}', controller['args'])
+        self.assertIn('auto_direction:=true', controller['args'])
+        self.assertFalse(any(arg.startswith('log_csv:=') for arg in controller['args']))
         self.assertEqual([c['domain'] for c in (vehicle, controller)], ['43', '43'])
+
+    def test_only_indoor_hardware_selects_sparse_lidar(self):
+        env = self.indoor_autonomy_env()
+        for mode, hardware in [('prepare', '0'), ('autonomy', '0'), ('autonomy', '1')]:
+            with self.subTest(mode=mode, hardware=hardware):
+                env.update(AAC_RUN_MODE=mode, AAC_AUTONOMY_HARDWARE=hardware)
+                result = self.run_script(RUNNER, 'localization', **env)
+                self.assertEqual(result.returncode, 0, result.stderr)
+                args = self.read_calls()[-1]['args']
+                self.assertIn('max_lidar_age_s:=0.25', args)
+                self.assertEqual('point_filter_num:=6' in args, hardware == '1')
+
+    def test_fusion_enables_both_the_estimator_and_the_vehicle_inputs(self):
+        env = self.indoor_autonomy_env()
+        env['AAC_ODOM_FUSION'] = '1'
+        for component in ('localization', 'vehicle'):
+            result = self.run_script(RUNNER, component, **env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn('odometry_fusion:=true', self.read_calls()[-1]['args'])
+        result = self.run_script(RUNNER, 'record-vehicle', **env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertIn('/drive/applied', self.read_calls()[-1]['args'])
+        result = self.run_script(RUNNER, 'record-sensors', **env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        for topic in ('/localization/fastlio_odom', '/localization/vehicle_odom', '/localization/fused_odom'):
+            self.assertIn(topic, self.read_calls()[-1]['args'])
+
+    def test_autonomy_layout_and_csv_follow_recording_choice(self):
+        import yaml
+        env = self.indoor_autonomy_env()
+        for extra, expected in [({}, ['Vehicle', 'Lidar', 'Localization', 'MPCC']),
+                                ({'AAC_RECORD_RUN': '1'}, ['Vehicle', 'Lidar', 'Localization', 'MPCC', 'Record', 'Monitor'])]:
+            result = self.run_script(AAC/'start.sh', 'autonomy', '-d', **env, **extra)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            config = Path(self.read_calls()[-1]['args'][-1])
+            windows = yaml.safe_load(config.read_text())['windows']
+            self.assertEqual([w['window_name'] for w in windows], expected)
+            result = self.run_script(RUNNER, 'controller', **env, **extra)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            args = self.read_calls()[-1]['args']
+            self.assertEqual(any(a.startswith('log_csv:=') for a in args), 'Record' in expected)
+
+    def test_hardware_can_mode_requires_and_loads_the_driver_overlay(self):
+        env = self.indoor_autonomy_env()
+        overlay = self.root/'can overlay.bash'
+        env.update(AAC_AUTONOMY_HARDWARE='1', AAC_VESC_CAN_SETUP=str(overlay))
+        result = self.run_script(RUNNER, 'check', **env)
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn(str(overlay), result.stderr)
+        self.assertFalse(self.calls.exists())
+
+        overlay.write_text('export ROS_DOMAIN_ID=123\n')
+        result = self.run_script(RUNNER, 'vehicle', **env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        vehicle, = self.read_calls()
+        self.assertEqual(vehicle['domain'], '123')
+        self.assertIn('hardware:=true', vehicle['args'])
+        self.assertIn('vesc_can_forward:=true', vehicle['args'])
 
     @unittest.skipUnless(shutil.which('tmux') and shutil.which('tmuxp'), 'tmux and tmuxp required')
     def test_real_tmuxp_keeps_settings_with_an_existing_server_and_finalizes_bags(self):

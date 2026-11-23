@@ -6,7 +6,7 @@ from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
 
 from navigation.localization3d.estimator import Registration
-from navigation.localization3d.streaming import MapSurfaces, MapTracker, initial_pose, stamp_is_fresh
+from navigation.localization3d.streaming import MapSurfaces, MapTracker, initial_pose, rviz_seed, stamp_is_fresh
 
 
 class LiveRegistrationTest(unittest.TestCase):
@@ -19,6 +19,13 @@ class LiveRegistrationTest(unittest.TestCase):
     @staticmethod
     def accept(world, points, prior, **kwargs):
         return Registration(prior.copy(), True, 'accepted')
+
+    def test_rviz_seed_uses_clicked_heading_floor_height_and_fastlio_tilt(self):
+        odom_from_base = initial_pose([9., 8., 7., .04, -.02, -.7])
+        seed = rviz_seed(2., 3., 1.5, [.01, .02, -.9], odom_from_base)
+        np.testing.assert_allclose(seed[:3, 3], [2., 3., -.765])
+        angles = Rotation.from_matrix(seed[:3, :3]).as_euler('xyz')
+        np.testing.assert_allclose(angles, [.04, -.02, 1.5])
 
     def test_pose_and_twist_refer_to_the_axle_midpoint(self):
         # The FAST-LIO origin is offset from the axle midpoint and rotated 90°.

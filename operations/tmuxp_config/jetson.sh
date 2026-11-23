@@ -23,6 +23,17 @@ fi
 
 check_config() {
   local errors=0 path
+  odometry_fusion=false
+  case "$AAC_ODOM_FUSION" in
+    0) ;;
+    1) $builtin_autonomy || { echo 'AAC_ODOM_FUSION requires the built-in indoor autonomy profile.' >&2; return 1; }
+       odometry_fusion=true ;;
+    *) echo 'AAC_ODOM_FUSION must be 0 or 1.' >&2; return 1 ;;
+  esac
+  if [[ "$AAC_RECORD_RUN" != 0 && "$AAC_RECORD_RUN" != 1 ]]; then
+    echo 'AAC_RECORD_RUN must be 0 or 1.' >&2
+    return 1
+  fi
   if $builtin_autonomy; then
     if [[ -n "$AAC_CONTROL_START" || -n "$AAC_VEHICLE_START" ]]; then
       echo 'Choose AAC_AUTONOMY_PROFILE or both custom startup scripts.' >&2
@@ -32,7 +43,11 @@ check_config() {
       echo 'AAC_AUTONOMY_HARDWARE must be 0 or 1.' >&2
       errors=1
     fi
-    if ! drive_speed_limit="$(cd "$AAC_REPO" && python3 - "$AAC_AUTONOMY_PROFILE" "$AAC_MANUAL_CONFIG" "$AAC_AUTONOMY_HARDWARE" <<'PY'
+    if [[ -n "$AAC_VESC_CAN_SETUP" && ! -r "$AAC_VESC_CAN_SETUP" ]]; then
+      echo "Missing VESC CAN driver setup: $AAC_VESC_CAN_SETUP" >&2
+      errors=1
+    fi
+    if ! drive_limits="$(cd "$AAC_REPO" && python3 - "$AAC_AUTONOMY_PROFILE" "$AAC_MANUAL_CONFIG" "$AAC_AUTONOMY_HARDWARE" <<'PY'
 from pathlib import Path
 import os
 import sys
@@ -47,11 +62,12 @@ try:
         serial = Path(yaml.safe_load(Path(manual).read_text())['/vesc/vesc_driver']['ros__parameters']['port'])
         if not serial.is_char_device() or not os.access(serial, os.R_OK | os.W_OK):
             raise ValueError(f'Cannot access VESC serial port {serial}')
-    print(float(limits.auto_speed_mps))
+    print(float(limits.auto_speed_mps), limits.min_start_speed)
 except (KeyError, OSError, ValueError, TypeError, yaml.YAMLError) as error:
     sys.exit(f'Indoor autonomy configuration: {error}')
 PY
     )"; then errors=1; fi
+    read -r drive_speed_limit drive_min_start_speed <<< "$drive_limits"
   elif [[ "$AAC_RUN_MODE" == autonomy ]]; then
     for path in AAC_CONTROL_START AAC_VEHICLE_START; do
       if [[ -z "${!path}" || ! -x "${!path}" || ! -f "${!path}" ]]; then
@@ -61,7 +77,7 @@ PY
     done
   fi
   # Normalize to DOUBLE_ARRAY, also rejecting booleans, NaN and infinity.
-  if [[ "$AAC_INITIAL_BASE_POSE" != auto ]] && ! AAC_INITIAL_BASE_POSE="$(python3 - <<'PY'
+  if [[ "$AAC_INITIAL_BASE_POSE" != rviz ]] && ! AAC_INITIAL_BASE_POSE="$(python3 - <<'PY'
 import json, math, os, sys
 try:
     pose = json.loads(os.environ.get('AAC_INITIAL_BASE_POSE', ''))
@@ -70,7 +86,7 @@ try:
         raise ValueError()
     print(json.dumps([float(v) for v in pose], separators=(',', ':')))
 except (ValueError, TypeError, OverflowError):
-    sys.exit('AAC_INITIAL_BASE_POSE: set auto or six finite numbers [x,y,z,roll,pitch,yaw]')
+    sys.exit('AAC_INITIAL_BASE_POSE: set rviz or six finite numbers [x,y,z,roll,pitch,yaw]')
 PY
   )"; then errors=1; fi
   export AAC_INITIAL_BASE_POSE
@@ -80,10 +96,6 @@ PY
       "$AAC_DDS_PROFILE"; do
     [[ -f "$path" ]] || { echo "Missing file: $path" >&2; errors=1; }
   done
-  if [[ "$AAC_INITIAL_BASE_POSE" == auto && ! -f "$AAC_MAP_DIR/occupancy.yaml" ]]; then
-    echo "Missing file: $AAC_MAP_DIR/occupancy.yaml (required for automatic localization)" >&2
-    errors=1
-  fi
   if [[ "$AAC_RUN_MODE" == prepare ]] || $builtin_autonomy; then
     for path in "$AAC_MANUAL_SETUP" "$AAC_MANUAL_CONFIG"; do
       [[ -f "$path" ]] || { echo "Missing file: $path" >&2; errors=1; }
@@ -109,9 +121,11 @@ if [[ "$action" == check ]]; then
   exit
 fi
 
-: "${AAC_RUN_DIR:?Use bash start.sh so each recording has its own directory}"
+: "${AAC_RUN_DIR:?Use bash start.sh so each session has its own settings directory}"
 [[ -d "$AAC_RUN_DIR" ]] || { echo "Missing run directory: $AAC_RUN_DIR" >&2; exit 1; }
-exec > >(tee -a "$AAC_RUN_DIR/$action.log") 2>&1
+if [[ "$AAC_RECORD_RUN" == 1 ]]; then
+  exec > >(tee -a "$AAC_RUN_DIR/$action.log") 2>&1
+fi
 source "$AAC_ROS_SETUP"
 export ROS_DOMAIN_ID="$AAC_SENSOR_DOMAIN" ROS_LOCALHOST_ONLY=0
 export FASTRTPS_DEFAULT_PROFILES_FILE="$AAC_DDS_PROFILE"
@@ -134,9 +148,17 @@ case "$action" in
     exec ros2 launch "$AAC_REPO/system/f1tenth/config/agx/mid360.launch.py"
     ;;
   localization)
+    localization_args=(max_lidar_age_s:=0.25)
+    if $builtin_autonomy && [[ "$AAC_AUTONOMY_HARDWARE" == 1 ]]; then
+      localization_args+=(point_filter_num:=6)
+    fi
+    if $odometry_fusion; then
+      localization_args+=(odometry_fusion:=true "fusion_profile:=$AAC_AUTONOMY_PROFILE")
+    fi
     exec ros2 launch "$AAC_REPO/navigation/localization3d/localization_mpcc.launch.py" \
       "map_dir:=$AAC_MAP_DIR" "track_csv:=$AAC_TRACK_CSV" \
-      "initial_base_pose:=$AAC_INITIAL_BASE_POSE" use_sim_time:=false
+      "initial_base_pose:=$AAC_INITIAL_BASE_POSE" \
+      use_sim_time:=false "${localization_args[@]}"
     ;;
   controller)
     if [[ "$AAC_RUN_MODE" == autonomy ]] && ! $builtin_autonomy; then exec "$AAC_CONTROL_START"; fi
@@ -145,33 +167,53 @@ case "$action" in
     export PYTHONPATH="$AAC_REPO${PYTHONPATH:+:$PYTHONPATH}:/usr/lib/python3/dist-packages"
     drive_args=()
     if $builtin_autonomy; then
-      drive_args=(-p "drive_speed_limit:=$drive_speed_limit")
+      drive_args=(-p "drive_speed_limit:=$drive_speed_limit" -p "drive_min_start_speed:=$drive_min_start_speed"
+                  -p auto_direction:=true)
     else
-      echo 'PREPARE: MPCC computes and logs only; PS5 controls the car.'
+      echo 'PREPARE: MPCC computes the trajectory; PS5 controls the car.'
+    fi
+    if [[ "$AAC_RECORD_RUN" == 1 ]]; then
+      drive_args+=(-p "log_csv:=$AAC_RUN_DIR/mpcc.csv")
     fi
     exec "$AAC_MPCC_PYTHON" -m control.acados_mpcc.ros_shadow --ros-args \
-      -p use_sim_time:=false -p "track_csv:=$AAC_TRACK_CSV" -p "log_csv:=$AAC_RUN_DIR/mpcc.csv" "${drive_args[@]}"
+      -p use_sim_time:=false -p "track_csv:=$AAC_TRACK_CSV" "${drive_args[@]}"
     ;;
   vehicle)
     if $builtin_autonomy; then
       hardware=false
-      if [[ "$AAC_AUTONOMY_HARDWARE" == 1 ]]; then hardware=true; fi
+      vesc_can_forward=false
+      if [[ "$AAC_AUTONOMY_HARDWARE" == 1 ]]; then
+        hardware=true
+        if [[ -n "$AAC_VESC_CAN_SETUP" ]]; then
+          source "$AAC_VESC_CAN_SETUP"
+          vesc_can_forward=true
+        fi
+      fi
       exec ros2 launch "$AAC_REPO/system/f1tenth/config/agx/indoor_vehicle.launch.py" \
-        "manual_config:=$AAC_MANUAL_CONFIG" "calibration_file:=$AAC_AUTONOMY_PROFILE" "hardware:=$hardware"
+        "manual_config:=$AAC_MANUAL_CONFIG" "calibration_file:=$AAC_AUTONOMY_PROFILE" \
+        "hardware:=$hardware" "vesc_can_forward:=$vesc_can_forward" "odometry_fusion:=$odometry_fusion"
     fi
     if [[ "$AAC_RUN_MODE" == autonomy ]]; then exec "$AAC_VEHICLE_START"; fi
     echo 'PREPARE: existing manual-only PS5/VESC launch, disarmed on startup.'
     exec ros2 launch f1tenth_manual manual.launch.py stage:=drive steering:=true "config_file:=$AAC_MANUAL_CONFIG"
     ;;
   record-sensors)
-    exec ros2 bag record -o "$AAC_RUN_DIR/sensors" /livox/lidar /livox/imu /tf /tf_static /localization/odom /mpcc/state
+    fusion_topics=()
+    if $odometry_fusion; then
+      fusion_topics=(/localization/fastlio_odom /localization/vehicle_odom /localization/fused_odom)
+    fi
+    exec ros2 bag record -o "$AAC_RUN_DIR/sensors" /livox/lidar /livox/imu /tf /tf_static /initialpose \
+      /localization/odom /mpcc/state "${fusion_topics[@]}"
     ;;
   record-vehicle)
     if $builtin_autonomy; then
       output=/drive/preview
+      fusion_topics=()
+      if $odometry_fusion; then fusion_topics=(/drive/applied); fi
       if [[ "$AAC_AUTONOMY_HARDWARE" == 1 ]]; then output=/vesc/commands; fi
       exec ros2 bag record -o "$AAC_RUN_DIR/ps5" /manual/joy /manual/ackermann_drive \
-        /mpcc/drive_request /drive/mode "$output/motor/speed" "$output/servo/position" /vesc/sensors/core
+        /mpcc/drive_request /drive/mode \
+        "$output/motor/speed" "$output/servo/position" /vesc/sensors/core "${fusion_topics[@]}"
     fi
     exec ros2 bag record -o "$AAC_RUN_DIR/ps5" /manual/joy /manual/ackermann_drive \
       /manual/motor_speed /manual/servo_position /vesc/sensors/core /ackermann_auto /ackermann_drive

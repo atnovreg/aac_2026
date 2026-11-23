@@ -7,6 +7,10 @@ import yaml
 from .drive_selector import DriveSelector, HardwareLimits, OperatorInput
 
 
+DRIVE_PERIOD_S = .02
+MAP_REFERENCE_WAIT_S = 2 * DRIVE_PERIOD_S
+
+
 def load_config(calibration_path, manual_path):
     config = yaml.safe_load(Path(calibration_path).read_text())
     manual = yaml.safe_load(Path(manual_path).read_text())
@@ -33,7 +37,7 @@ def main():
     import rclpy
     from rclpy.clock import Clock, ClockType
     from rclpy.executors import ExternalShutdownException
-    from sensor_msgs.msg import Joy
+    from sensor_msgs.msg import Joy, TimeReference
     from std_msgs.msg import Float64, String
     from vesc_msgs.msg import VescStateStamped
 
@@ -49,8 +53,17 @@ def main():
         motor = node.create_publisher(Float64, f'{topics}/motor/speed', 1)
         servo = node.create_publisher(Float64, f'{topics}/servo/position', 1)
         mode = node.create_publisher(String, '/drive/mode', 1)
+        fusion = node.declare_parameter('odometry_fusion', False).value
+        applied = node.create_publisher(AckermannDriveStamped, '/drive/applied', 10) if fusion else None
+        if fusion:
+            from navigation.localization3d.odom_fusion import MAX_MAP_AGE_NS
+            anchor_history_ns = round(limits.auto_command_hold_s * 1e9)
+        anchors = {}
+        auto_request_stamp = 0
+        missing_map_since = None
         selector = DriveSelector(limits)
         previous_mode = None
+        previous_armed = False
 
         def source_time(header, timeout):
             stamp = header.stamp.sec*1_000_000_000 + header.stamp.nanosec
@@ -64,7 +77,8 @@ def main():
             stamp = source_time(msg.header, selector.JOY_TIMEOUT)
             if len(msg.buttons) > max(buttons) and stamp is not None:
                 controls = OperatorInput(*(bool(msg.buttons[index]) for index in buttons))
-            selector.operator(controls, stamp if stamp is not None else time.monotonic())
+            received = time.monotonic()
+            selector.operator(controls, stamp if stamp is not None else received, received_at=received)
 
         def wheel(msg):
             stamp = source_time(msg.header, selector.FEEDBACK_TIMEOUT)
@@ -79,23 +93,78 @@ def main():
             else:
                 receiver(float('nan'), 0., time.monotonic())
 
+        def auto_command(msg):
+            nonlocal auto_request_stamp
+            auto_request_stamp = msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec
+            command(msg, selector.autonomy)
+
+        def map_reference(msg):
+            stamp = msg.time_ref.sec * 1_000_000_000 + msg.time_ref.nanosec
+            prediction = msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec
+            now = node.get_clock().now().nanoseconds
+            if (msg.header.frame_id == 'indoor_map' and msg.source == '/localization/odom'
+                    and 0 < stamp <= prediction <= now and now - prediction <= anchor_history_ns):
+                # Keep the source stamp long enough to recognize an expired map on a held command.
+                for key in tuple(anchors):
+                    if not 0 <= now - key <= anchor_history_ns:
+                        del anchors[key]
+                anchors[prediction] = stamp
+
         def publish():
-            nonlocal previous_mode
-            output = selector.output(time.monotonic())
+            nonlocal previous_mode, previous_armed, missing_map_since
+            now = time.monotonic()
+            stamp = node.get_clock().now()
+            map_stamp = anchors.get(auto_request_stamp, 0)
+            if fusion and selector.auto_command is not None and not map_stamp:
+                # The command and its map reference can arrive on different timer ticks.
+                if missing_map_since is None:
+                    missing_map_since = now
+                invalid_map = now - missing_map_since >= MAP_REFERENCE_WAIT_S
+            else:
+                missing_map_since = None
+                invalid_map = map_stamp > stamp.nanoseconds
+            if invalid_map:
+                selector.autonomy(0., 0., now)
+            map_ready = (not fusion or
+                         0 < map_stamp <= stamp.nanoseconds <= map_stamp + MAX_MAP_AGE_NS)
+            output = selector.output(now, auto_map_ready=map_ready)
             motor.publish(Float64(data=output.erpm))
             servo.publish(Float64(data=output.servo))
             mode.publish(String(data=output.mode))
+            if applied is not None:
+                msg = AckermannDriveStamped()
+                msg.header.stamp = stamp.to_msg()
+                msg.header.frame_id = 'base_link'
+                msg.drive.speed = output.erpm / limits.wheel_erpm_per_mps
+                msg.drive.steering_angle = (output.servo - limits.auto_servo_center) / limits.auto_servo_gain
+                applied.publish(msg)
             if output.mode != previous_mode:
                 node.get_logger().info(f'Drive mode {output.mode}')
                 previous_mode = output.mode
+            if selector.armed != previous_armed:
+                node.get_logger().info(f'Drive selector armed={selector.armed}')
+                previous_armed = selector.armed
+            if (output.mode == 'stop' and selector.joy is not None
+                    and selector.joy[1].manual):
+                if not selector.fresh(selector.wheel, now, selector.FEEDBACK_TIMEOUT):
+                    reason = 'no fresh fault-free VESC feedback from the configured controller'
+                elif not selector.fresh(selector.joy, now, selector.JOY_TIMEOUT):
+                    reason = 'stale joystick input'
+                elif not selector.armed:
+                    reason = 'waiting for neutral buttons and a new arm press'
+                else:
+                    reason = 'no fresh manual command'
+                node.get_logger().warning(f'Manual output stopped: {reason}', throttle_duration_sec=2.)
 
-        node.create_subscription(Joy, '/manual/joy', joy, 1)
-        node.create_subscription(VescStateStamped, '/vesc/sensors/core', wheel, 1)
+        # Retain reliable input samples during bursts. Source stamps still gate freshness.
+        node.create_subscription(Joy, '/manual/joy', joy, 10)
+        node.create_subscription(VescStateStamped, '/vesc/sensors/core', wheel, 10)
         node.create_subscription(AckermannDriveStamped, '/manual/ackermann_drive',
-                                 lambda msg: command(msg, selector.manual), 1)
-        node.create_subscription(AckermannDriveStamped, '/mpcc/drive_request',
-                                 lambda msg: command(msg, selector.autonomy), 1)
-        node.create_timer(.02, publish, clock=Clock(clock_type=ClockType.STEADY_TIME))
+                                 lambda msg: command(msg, selector.manual), 10)
+        node.create_subscription(AckermannDriveStamped, '/mpcc/drive_request', auto_command, 1)
+        if fusion:
+            node.create_subscription(TimeReference, '/localization/fused_map_stamp', map_reference, 5)
+        node.create_timer(DRIVE_PERIOD_S, publish, clock=Clock(clock_type=ClockType.STEADY_TIME))
         node.get_logger().info(f'Drive selector ready, output namespace {topics}')
         try:
             rclpy.spin(node)

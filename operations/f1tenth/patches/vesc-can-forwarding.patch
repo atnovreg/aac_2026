@@ -1,0 +1,135 @@
+--- a/include/vesc_driver/vesc_packet.hpp
++++ b/include/vesc_driver/vesc_packet.hpp
+@@ -94,6 +94,8 @@
+ {
+ public:
+   virtual ~VescPacket() {}
++
++  VescPacket forwarded(uint8_t controller_id) const;
+
+   virtual const std::string & name() const
+   {
+--- a/include/vesc_driver/vesc_interface.hpp
++++ b/include/vesc_driver/vesc_interface.hpp
+@@ -95,7 +95,8 @@
+    *
+    * @throw SerialException
+    */
+   void connect(const std::string & port);
++  void connect(const std::string & port, int can_forward_id);
+
+   /**
+    * Closes the serial port interface to the VESC.
+--- a/src/vesc_packet.cpp
++++ b/src/vesc_packet.cpp
+@@ -34,6 +34,8 @@
+ #include <iterator>
+ #include <memory>
+ #include <string>
++#include <algorithm>
++#include <stdexcept>
+ #include <cmath>
+
+ #include "vesc_driver/datatypes.hpp"
+@@ -92,6 +94,21 @@
+   *payload_.first = payload_id;
+ }
+
++VescPacket VescPacket::forwarded(uint8_t controller_id) const
++{
++  const auto payload_size = std::distance(payload_.first, payload_.second);
++  if (payload_size > VESC_MAX_PAYLOAD_SIZE - 2) {
++    throw std::length_error("VESC CAN payload is too large");
++  }
++  VescPacket packet("ForwardCAN", payload_size + 2, COMM_FORWARD_CAN);
++  *(packet.payload_.first + 1) = controller_id;
++  std::copy(payload_.first, payload_.second, packet.payload_.first + 2);
++  const auto crc = CRC::Calculate(&*packet.payload_.first, payload_size + 2, CRC_TYPE);
++  *(packet.frame_->end() - 3) = static_cast<uint8_t>(crc >> 8);
++  *(packet.frame_->end() - 2) = static_cast<uint8_t>(crc & 0xFF);
++  return packet;
++}
++
+ VescPacket::VescPacket(const std::string & name, std::shared_ptr<VescFrame> raw)
+ : VescFrame(*raw), name_(name)
+ {
+--- a/src/vesc_interface.cpp
++++ b/src/vesc_interface.cpp
+@@ -58,6 +58,7 @@
+   void on_configure();
+   void connect(const std::string & port);
+
++  int can_forward_id_ = -1;
+   bool packet_thread_run_;
+   std::unique_ptr<std::thread> packet_thread_;
+   PacketHandlerFunction packet_handler_;
+@@ -189,13 +190,23 @@
+   impl_->error_handler_ = handler;
+ }
+
+ void VescInterface::connect(const std::string & port)
++{
++  connect(port, -1);
++}
++
++void VescInterface::connect(const std::string & port, int can_forward_id)
+ {
+   // todo - mutex?
+
+   if (isConnected()) {
+     throw SerialException("Already connected to serial port.");
+   }
++
++  if (can_forward_id < -1 || can_forward_id > 254) {
++    throw SerialException("can_forward_id must be -1 (direct USB) or 0 to 254");
++  }
++  impl_->can_forward_id_ = can_forward_id;
+
+   // connect to serial port
+   try {
+@@ -220,7 +231,9 @@
+   if (isConnected()) {
+     // bring down read thread
+     impl_->packet_thread_run_ = false;
+-    requestFWVersion();
++    // Wake the serial reader even when the CAN target is offline.
++    const VescPacketRequestFWVersion wake_reader;
++    impl_->serial_driver_->port()->async_send(wake_reader.frame());
+     impl_->packet_thread_->join();
+     impl_->serial_driver_->port()->close();
+   }
+@@ -238,7 +251,18 @@
+
+ void VescInterface::send(const VescPacket & packet)
+ {
+-  impl_->serial_driver_->port()->async_send(packet.frame());
++  const auto port = impl_->serial_driver_->port();
++  if (impl_->can_forward_id_ < 0) {
++    port->async_send(packet.frame());
++    return;
++  }
++
++  // Keep the CAN envelope alive until the serial write has finished.
++  const auto forwarded = packet.forwarded(static_cast<uint8_t>(impl_->can_forward_id_));
++  const auto & frame = forwarded.frame();
++  if (port->send(frame) != frame.size()) {
++    throw SerialException("incomplete VESC CAN serial write");
++  }
+ }
+
+ void VescInterface::requestFWVersion()
+--- a/src/vesc_driver.cpp
++++ b/src/vesc_driver.cpp
+@@ -67,10 +67,11 @@
+ {
+   // get vesc serial port address
+   std::string port = declare_parameter<std::string>("port", "");
++  const int can_forward_id = declare_parameter<int>("can_forward_id", -1);
+
+   // attempt to connect to the serial port
+   try {
+-    vesc_.connect(port);
++    vesc_.connect(port, can_forward_id);
+   } catch (SerialException e) {
+     RCLCPP_FATAL(get_logger(), "Failed to connect to the VESC, %s.", e.what());
+     rclcpp::shutdown();

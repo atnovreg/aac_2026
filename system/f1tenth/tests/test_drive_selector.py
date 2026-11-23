@@ -22,6 +22,15 @@ class DriveSelectorTest(unittest.TestCase):
         self.feed(1.0, OperatorInput(arm=True, auto=True))
         self.assertEqual(self.gate.output(1.0).erpm, 0.)
 
+    def test_start_speed_uses_the_installed_controllers_erpm_deadband(self):
+        config = hardware_config()
+        self.assertEqual(HardwareLimits(config).min_start_speed, 0.)
+        config['speed_pid_min_erpm'] = 900.
+        self.assertAlmostEqual(HardwareLimits(config).min_start_speed, 900. / 3800.)
+        config['speed_pid_min_erpm'] = 12000.
+        with self.assertRaises(ValueError):
+            HardwareLimits(config)
+
     def test_manual_override_is_prioritized_and_auto_requires_new_request(self):
         self.arm()
         self.feed(1.15, OperatorInput(auto=True))
@@ -52,6 +61,84 @@ class DriveSelectorTest(unittest.TestCase):
             self.gate.operator(OperatorInput(auto=True), t)
             self.gate.feedback(-3800., 117, 0, t)
         self.assertEqual(self.gate.output(1.49).erpm, 0.)
+
+    def test_expired_map_pauses_until_a_fresh_request_with_l1_held(self):
+        self.arm()
+        auto = OperatorInput(auto=True)
+        self.feed(1.15, auto)
+        self.assertEqual(self.gate.output(1.15).mode, 'auto')
+        self.assertEqual(self.gate.output(1.17, auto_map_ready=False).erpm, 0.)
+        self.feed(1.19, auto)
+        self.assertEqual(self.gate.output(1.19, auto_map_ready=False).erpm, 0.)
+        self.feed(1.21, auto)
+        self.assertEqual(self.gate.output(1.21).mode, 'auto')
+
+    def test_hard_stops_still_require_operator_action_during_map_pause(self):
+        auto = OperatorInput(auto=True)
+        for reason in ('stop_button', 'joy_timeout', 'vesc_fault', 'command_timeout'):
+            with self.subTest(reason=reason):
+                self.gate = DriveSelector(HardwareLimits(hardware_config()))
+                self.arm()
+                self.feed(1.15, auto)
+                self.assertEqual(self.gate.output(1.15).mode, 'auto')
+                self.assertEqual(self.gate.output(1.17, auto_map_ready=False).erpm, 0.)
+                now = 1.19
+                if reason == 'stop_button':
+                    self.gate.operator(OperatorInput(auto=True, stop=True), 1.18)
+                elif reason == 'vesc_fault':
+                    self.gate.feedback(0., 117, 1, 1.18)
+                elif reason == 'joy_timeout':
+                    now = 1.60
+                    self.gate.feedback(0., 117, 0, now)
+                    self.gate.autonomy(1., .1, now)
+                elif reason == 'command_timeout':
+                    now = 1.42
+                    self.gate.operator(auto, now)
+                    self.gate.feedback(0., 117, 0, now)
+                self.assertEqual(self.gate.output(now, auto_map_ready=False).mode, 'stop')
+                self.feed(now + .02, auto)
+                self.assertEqual(self.gate.output(now + .02).mode, 'stop')
+
+    def test_extended_auto_hold_expires_and_requires_l1_release(self):
+        config = dict(hardware_config(), auto_command_hold_s=.30)
+        self.gate = DriveSelector(HardwareLimits(config))
+        self.arm()
+        auto = OperatorInput(auto=True)
+        self.feed(1.15, auto)
+        self.assertEqual(self.gate.output(1.15).mode, 'auto')
+        self.gate.operator(auto, 1.41)
+        self.gate.feedback(-1000., 117, 0, 1.41)
+        self.assertEqual(self.gate.output(1.41).mode, 'auto')
+        self.assertEqual(self.gate.output(1.451).mode, 'stop')
+        self.feed(1.46, auto)
+        self.assertEqual(self.gate.output(1.46).mode, 'stop')
+        self.feed(1.47)
+        self.feed(1.48, auto)
+        self.assertEqual(self.gate.output(1.48).mode, 'auto')
+
+    def test_extended_hold_only_applies_to_the_selected_command(self):
+        auto = OperatorInput(auto=True)
+        for case in ('new_request', 'release_repress', 'manual'):
+            with self.subTest(case=case):
+                config = dict(hardware_config(), auto_command_hold_s=.30)
+                self.gate = DriveSelector(HardwareLimits(config))
+                self.arm()
+                self.feed(1.15, auto)
+                self.assertEqual(self.gate.output(1.15).mode, 'auto')
+                if case == 'new_request':
+                    self.gate.autonomy(.4, .1, 1.151)
+                elif case == 'release_repress':
+                    self.gate.operator(OperatorInput(), 1.40)
+                operator = OperatorInput(manual=True) if case == 'manual' else auto
+                self.gate.operator(operator, 1.41)
+                self.gate.feedback(-1000., 117, 0, 1.41)
+                self.assertEqual(self.gate.output(1.41).mode, 'stop')
+
+    def test_auto_hold_profile_bounds(self):
+        self.assertEqual(HardwareLimits(hardware_config()).auto_command_hold_s, .25)
+        for value in (.24, .301, float('nan'), True, '.30'):
+            with self.subTest(value=value), self.assertRaises(ValueError):
+                HardwareLimits(dict(hardware_config(), auto_command_hold_s=value))
 
     def test_motor_caps_faults_and_operator_stop(self):
         self.arm()

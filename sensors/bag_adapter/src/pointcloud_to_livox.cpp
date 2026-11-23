@@ -11,7 +11,11 @@ class Adapter : public rclcpp::Node {
  public:
   Adapter() : Node("pointcloud_to_livox") {
     pub_ = create_publisher<livox_ros_driver2::msg::CustomMsg>("/livox/lidar_custom", 100);
-    sub_ = create_subscription<sensor_msgs::msg::PointCloud2>("/livox/lidar", 100,
+    auto input_qos = rclcpp::QoS(100);
+    if (declare_parameter<bool>("live_input", false)) {
+      input_qos.keep_last(2).best_effort();
+    }
+    sub_ = create_subscription<sensor_msgs::msg::PointCloud2>("/livox/lidar", input_qos,
       [this](sensor_msgs::msg::PointCloud2::ConstSharedPtr msg) { convert(*msg); });
   }
  private:

@@ -7,7 +7,7 @@ from scipy.spatial.transform import Rotation
 import yaml
 
 from planning.track_pipeline.projection import read_pcd, xyz
-from .estimator import register
+from .estimator import register, register_gicp
 
 
 # Distances beyond this radius cannot enter the scan-match equations.
@@ -25,11 +25,11 @@ class MapSurfaces:
     def __init__(self, directory):
         directory = Path(directory)
         with np.load(directory / 'map_evidence.npz') as evidence:
-            plane = evidence['plane']
+            self.floor = evidence['plane']
         cloud = read_pcd(directory / 'map.pcd')
         # The offline comparison uses a 7.5 cm voxel grid over the floor and walls.
         points = xyz(cloud[::max(1, len(cloud) // 1_800_000)])
-        heights = points[:, 2] - (points[:, :2] @ plane[:2] + plane[2])
+        heights = points[:, 2] - (points[:, :2] @ self.floor[:2] + self.floor[2])
         points = points[(heights > -.10) & (heights < 2.55)]
         voxels = np.floor(points / .075).astype(np.int32)
         _, indices = np.unique(voxels, axis=0, return_inverse=True)
@@ -69,6 +69,13 @@ def initial_pose(values):
     return transform
 
 
+def rviz_seed(x, y, yaw, floor, odom_from_base):
+    # base_link is the axle midpoint, 5.5 cm above the fitted floor.
+    z = floor[0] * x + floor[1] * y + floor[2] + .055
+    roll, pitch, _ = Rotation.from_matrix(odom_from_base[:3, :3]).as_euler('xyz')
+    return initial_pose([x, y, z, roll, pitch, yaw])
+
+
 def imu_from_lidar(config_path):
     with open(config_path) as stream:
         mapping = yaml.safe_load(stream)['/**']['ros__parameters']['mapping']
@@ -85,17 +92,20 @@ def imu_from_lidar(config_path):
 
 
 class MapTracker:
-    def __init__(self, world, seed, base_from_imu):
+    def __init__(self, world, seed, base_from_imu, *, gicp=False):
         self.world = world
+        self.gicp = gicp
         self.initial_map_from_imu = seed @ base_from_imu
         self.imu_from_base = np.linalg.inv(base_from_imu)
         self.map_from_odom = None
         self.localized = False
         self.previous_odom_base = None
         self.previous_stamp_ns = None
+        self.last_twist = None
         self.requires_restart = False
 
     def update(self, stamp_ns, odom_from_imu, points):
+        self.last_twist = None
         if self.requires_restart:
             return None, 'time or FAST-LIO origin changed; restart with a new seed'
         odom_base = odom_from_imu @ self.imu_from_base
@@ -126,13 +136,15 @@ class MapTracker:
 
         self.previous_stamp_ns = stamp_ns
         self.previous_odom_base = odom_base
+        self.last_twist = twist
         ranges = np.einsum('ij,ij->i', points, points)
         points = points[(ranges > .45**2) & (ranges < 14**2)]
         # Give the approximate starting pose twice the refinement budget. In
         # tracking, FAST-LIO already predicts the motion to the new scan.
-        result = register(self.world, points, self.map_from_odom @ odom_from_imu,
-                          max_iterations=8 if self.localized else 16,
-                          max_distance=CORRESPONDENCE_RADIUS_M)
+        align = register_gicp if self.gicp else register
+        result = align(self.world, points, self.map_from_odom @ odom_from_imu,
+                       max_iterations=8 if self.localized else 16,
+                       max_distance=CORRESPONDENCE_RADIUS_M)
         if not result.accepted:
             return None, result.reason
         self.localized = True

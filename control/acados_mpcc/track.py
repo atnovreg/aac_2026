@@ -66,6 +66,12 @@ class Track:
             data, xy = data[:-1], xy[:-1]
         return cls(data["s"], xy, data["width_left"], data["width_right"], length)
 
+    def reversed(self):
+        """Keep the lap seam and physical corridor, reverse increasing progress."""
+        order = np.r_[0, np.arange(len(self.s) - 1, 0, -1)]
+        return Track((-self.s[order]) % self.length, self.xy[order],
+                     self.width_right[order], self.width_left[order], self.length)
+
     def reference(self, s):
         """Return center/tangent (...,2), yaw/curvature/widths (...) for scalar or array s."""
         wrapped = np.mod(np.asarray(s, dtype=float), self.length)
@@ -121,6 +127,30 @@ class Track:
         if previous_s is not None:
             progress += self.length * round((previous_s - progress) / self.length)
         return progress
+
+    def project_near(self, xy, progress):
+        """Project a short batch of predicted points near their own progress estimates."""
+        xy = np.asarray(xy, dtype=float)
+        seed = np.asarray(progress, dtype=float)
+        if seed.ndim != 1 or xy.shape != (seed.size, 2):
+            raise ValueError("Expected one XY point per progress estimate")
+        s = seed.copy()
+        window = min(self.length / 4, max(1., self.length * .03))
+        # Newton steps minimize squared distance to the same local periodic spline.
+        for _ in range(5):
+            wrapped = s % self.length
+            delta = xy - self._spline(wrapped)
+            tangent = self._spline(wrapped, nu=1)
+            curvature = (tangent**2 - delta * self._spline(wrapped, nu=2)).sum(axis=1)
+            if np.any(curvature <= 0.):
+                break
+            step = (delta * tangent).sum(axis=1) / curvature
+            s += step
+            if np.any(np.abs(s - seed) > window):
+                break
+            if np.all(np.abs(step) < 1e-7):
+                return s
+        return np.array([self.project(point, guess) for point, guess in zip(xy, seed)])
 
     def symbolic_reference(self, s):
         """Return (center2, unit_tangent2) as differentiable, C-generatable MX graphs."""

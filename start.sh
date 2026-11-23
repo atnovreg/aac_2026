@@ -33,6 +33,9 @@ if [[ "$action" != sim ]]; then
   source "$AAC_SETTINGS"
   source "$repo/operations/tmuxp_config/jetson.env"
   set +a
+  if [[ "$AAC_RECORD_RUN" == 0 ]]; then
+    config="$repo/operations/tmuxp_config/drive.yaml"
+  fi
   mkdir -p -- "$AAC_LIVE_DIR/runs"
   export AAC_RUN_DIR
   AAC_RUN_DIR="$(mktemp -d "$AAC_LIVE_DIR/runs/$(date +%Y%m%d_%H%M%S)_XXXXXX")"

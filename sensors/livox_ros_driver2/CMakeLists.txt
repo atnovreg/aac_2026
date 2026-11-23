@@ -245,6 +245,13 @@ else(ROS_EDITION STREQUAL "ROS2")
     LIBRARY_NAME ${PROJECT_NAME}
   )
 
+  # CustomMsg encodes each point separately on the C++ Fast DDS path.
+  if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES
+     AND CMAKE_CXX_COMPILER_ID MATCHES "GNU|Clang"
+     AND TARGET ${LIVOX_INTERFACES}__rosidl_typesupport_fastrtps_cpp)
+    target_compile_options(${LIVOX_INTERFACES}__rosidl_typesupport_fastrtps_cpp PRIVATE -O3)
+  endif()
+
   ## make sure the livox_lidar_sdk_shared library is installed
   find_library(LIVOX_LIDAR_SDK_LIBRARY liblivox_lidar_sdk_shared.so /usr/local/lib REQUIRED)
 

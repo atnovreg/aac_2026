@@ -47,6 +47,12 @@ class SoftProfile:
         wrapped=np.asarray(progress)%self.length
         return np.stack([np.interp(wrapped,self.closed_s,self.closed_values[:,j]) for j in range(4)],axis=-1)
 
+    def reversed(self):
+        order = np.r_[0, np.arange(len(self.s) - 1, 0, -1)]
+        lower, upper, band_lower, band_upper = self.values[order].T
+        return SoftProfile((-self.s[order]) % self.length, self.length,
+                           -upper, -lower, band_upper, band_lower)
+
 
 class _ParameterAdapter:
     def __init__(self,solver,owner,profile):
@@ -64,10 +70,12 @@ class _ParameterAdapter:
 
 
 class SoftController(original_controller.Controller):
-    def __init__(self,track,config,build_dir):
+    def __init__(self,track,config,build_dir, *, reverse=False):
         if config.get('runtime_backend','python')!='python':
             raise ValueError('This experiment uses Python stage API; old C-batch has four parameters')
         profile=SoftProfile.load(config['soft_profile'])
+        if reverse:
+            profile = profile.reversed()
         build=original_controller.build_ocp
         def modified_build(*args,**kwargs):
             ocp,scale=build(*args,**kwargs)

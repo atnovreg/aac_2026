@@ -1,0 +1,22 @@
+[Unit]
+Description=Jetson indoor driving stack in the AAC_2026 tmux session
+Conflicts=f1tenth-manual.service
+After=f1tenth-manual.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=oneshot
+RemainAfterExit=yes
+# Livox binds this address during startup. The user manager can start before eno1 is ready.
+ExecStartPre=/bin/bash -o pipefail -c '/usr/sbin/ip -o -4 addr show to 192.168.1.50/32 | /usr/bin/grep -q .'
+ExecStart=/bin/bash %h/f1tenth_ws/live_indoor/indoor-drive/launch.sh drive -d
+ExecStop=/bin/bash %h/f1tenth_ws/live_indoor/indoor-drive/launch.sh stop
+Environment=STOP_WAIT_SECONDS=60
+TimeoutStopSec=75
+Restart=on-failure
+RestartSec=10
+# ExecStop targets AAC_2026. Other sessions may share the same tmux server.
+KillMode=process
+
+[Install]
+WantedBy=default.target

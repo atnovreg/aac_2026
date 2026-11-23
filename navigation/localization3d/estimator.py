@@ -5,6 +5,7 @@ not FAST-LIO or tightly coupled accelerometer-based inertial navigation.
 """
 from dataclasses import dataclass
 import numpy as np
+from scipy.spatial import cKDTree
 from scipy.spatial.transform import Rotation
 
 
@@ -19,13 +20,18 @@ class Registration:
     iterations:int=0
 
 
-def register(world,points_body,prior,max_iterations=30,max_distance=.6):
+def register(world,points_body,prior,max_iterations=30,max_distance=.6, *, generalized=False):
     points=np.asarray(points_body,dtype=float)
     original=np.asarray(prior,dtype=float).copy()
     if points.ndim!=2 or points.shape[1:]!=(3,) or len(points)<100 or not np.isfinite(points).all():
         return Registration(original,False,'insufficient finite 3D returns')
     # Deterministic uniform subsampling preserves the 3D scan, not an XY projection.
     if len(points)>2500:points=points[np.linspace(0,len(points)-1,2500,dtype=int)]
+    if generalized:
+        neighbours = points[cKDTree(points).query(points, k=14)[1]]
+        offsets = neighbours - neighbours.mean(axis=1, keepdims=True)
+        _, axes = np.linalg.eigh(offsets.transpose(0, 2, 1) @ offsets)
+        scan_normals = axes[:, :, 0]
     pose=original.copy()
     for iteration in range(max_iterations):
         rotated=points@pose[:3,:3].T
@@ -44,7 +50,21 @@ def register(world,points_body,prior,max_iterations=30,max_distance=.6):
         condition=float(eigen[-1]/max(eigen[0],1e-20))
         if eigen[0]<1e-5 or condition>1e9:
             return Registration(original,False,'degenerate 3D geometry',inlier_ratio=ratio,condition=condition,iterations=iteration+1)
-        step=np.linalg.solve(h+np.eye(6)*1e-5,-jac.T@(weight*r))
+        if generalized:
+            # GICP models both matched neighbourhoods as flattened covariances.
+            source = scan_normals[keep] @ pose[:3, :3].T
+            covariance = (2 * np.eye(3) - .99 * (
+                n[:, :, None] * n[:, None, :] + source[:, :, None] * source[:, None, :]))
+            information = np.linalg.inv(covariance) * weight[:, None, None]
+            translation = np.broadcast_to(np.eye(3), (len(q), 3, 3))
+            rotation = np.cross(np.eye(3)[None, :, :], q[:, None, :]).transpose(0, 2, 1)
+            jac = np.concatenate((translation, rotation), axis=2)
+            jt_info = jac.transpose(0, 2, 1) @ information
+            h = (jt_info @ jac).sum(axis=0)
+            gradient = np.einsum('nij,nj->i', jt_info, mapped[keep] - centres[keep])
+        else:
+            gradient = jac.T @ (weight * r)
+        step=np.linalg.solve(h+np.eye(6)*1e-5,-gradient)
         factor=max(1.,np.linalg.norm(step[:3])/.2,np.linalg.norm(step[3:])/.08)
         step/=factor
         pose[:3,3]+=step[:3]
@@ -61,6 +81,10 @@ def register(world,points_body,prior,max_iterations=30,max_distance=.6):
     accepted=ratio>=.5 and rmse<.08 and displacement<.8 and angle<.3
     return Registration(pose if accepted else original,accepted,'accepted' if accepted else 'quality/correction gate',
                         rmse,ratio,condition,iteration+1)
+
+
+def register_gicp(world, points, prior, **kwargs):
+    return register(world, points, prior, generalized=True, **kwargs)
 
 
 def mpcc_state(pose,velocity_map,gyro_body,progress):

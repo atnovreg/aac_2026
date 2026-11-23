@@ -56,13 +56,9 @@ wait "$pipeline"
 
 각 재생은 위치 추정 노드와 FAST-LIO를 새로 시작합니다. 재생 중 ROS 시간은 bag 플레이어가 공급합니다. 실제 MID-360을 직접 받을 때는 `use_sim_time:=false`를 사용하고, 현재 차량의 장착 TF와 지도상의 초기 자세를 공급합니다. 이 launch의 출력은 MPCC 상태 토픽까지입니다.
 
-### 라이다로 초기 자세 검색
+### RViz에서 초기 자세 지정
 
-위 launch의 `initial_base_pose`를 `auto`로 바꾸면 자동 초기화를 실행합니다. 지도 폴더에는 `map.pcd`, `map_evidence.npz`, `occupancy.yaml`이 필요합니다. 젯슨의 tmuxp 구성에서는 `AAC_INITIAL_BASE_POSE=auto`에 해당합니다.
-
-3D 점군을 지도에 비교해 한 층 전체에서 `x, y, yaw`를 찾습니다. 높이는 지도 바닥면과 실측 차축 높이 5.5cm로 잡고, roll과 pitch는 FAST-LIO를 사용합니다. 서로 떨어진 후보를 최대 16개 유지하고 후보당 32개 입자를 FAST-LIO 이동량으로 갱신합니다. 연속된 키프레임에서 같은 후보가 우세하고 3D ICP까지 통과하면 `Global hypothesis confirmed by 3D ICP`가 표시됩니다. 그 다음부터 기존 추적기가 `/localization/odom`을 발행합니다.
-
-복도 후보들이 비슷하면 `Localization` 창에서 후보 수, 점수 차이와 확정 진행 상황을 확인할 수 있습니다. 새 구조물이 보이는 구간의 관측이 들어올 때까지 확정을 보류합니다. `prepare` 모드에서는 PS5 수동주행으로 관측을 추가할 수 있습니다.
+실차 실행의 기본값은 `AAC_INITIAL_BASE_POSE=rviz`입니다. 위치추정 launch의 `initial_base_pose`도 기본값이 `rviz`입니다. RViz에서 차가 서 있는 위치와 앞쪽 방향을 지정하면 높이는 지도 바닥면과 차축 높이 5.5 cm로, roll과 pitch는 FAST-LIO로 채웁니다. 3D ICP 정합이 통과하면 `Initial pose confirmed by 3D ICP`가 표시되고 `/localization/odom` 발행을 시작합니다. 지정한 위치에서 정합이 안 되면 정차한 상태로 다시 찍을 수 있습니다. [Jetson에서 RViz로 초기화하는 절차](../../operations/tmuxp_config/README.md#rviz에서-초기-자세-지정)
 
 ### 같은 재생에서 MPCC 계산 확인
 
@@ -77,6 +73,18 @@ shadow=$!
 ```
 
 `Shadow solver ready`가 뜨면 위의 bag 재생 명령을 실행합니다. 이 노드는 새 상태마다 기존 실내 Slash 모델과 경로의 `soft_profile.npz`로 해를 계산하고, 종료 시 수신·통과 건수와 제외 사유를 출력합니다. 이전 제어 입력은 0으로 시작해 직전 계산값으로 갱신합니다. 출력은 로그에만 기록합니다. 재생이 끝난 뒤 `kill -TERM "$shadow"`와 `wait "$shadow"`로 종료합니다.
+
+### 오도메트리 세 궤적 비교
+
+실내 Jetson 실행에서 `AAC_ODOM_FUSION=1`을 설정하거나, 녹화 재생 시 위 launch에 `odometry_fusion:=true`를 추가합니다. 녹화 재생에서는 센서 bag과 차량 bag의 원본 입력 토픽을 같은 시계로 재생합니다. 센서 입력은 `/livox/lidar`, `/livox/imu`, `/tf`, `/tf_static`, `/initialpose`이고 차량 입력은 `/drive/applied`, `/vesc/sensors/core`입니다. VESC 메시지 패키지가 필요하며, 재생할 차량의 설정 파일은 `fusion_profile`로 지정할 수 있습니다.
+
+| RViz 궤적 | 오도메트리 | 계산 |
+|---|---|---|
+| 파랑 | `/localization/fastlio_odom` | FAST-LIO 자세를 차축 중심 기준으로 바꾸고 첫 지도 정합에서 얻은 고정 변환으로 표시 |
+| 주황 | `/localization/vehicle_odom` | VESC 실측 회전수와 차체 좌표계 자이로 각속도로 움직임을 적분 |
+| 초록 | `/localization/fused_odom` | 같은 움직임으로 예측하고 GICP가 보정한 과거 스캔 시점부터 현재까지 EKF를 다시 전파 |
+
+비교 모드의 MPCC는 융합 오도메트리를 사용합니다. 융합 노드는 차량 입력이 신선할 때 50 Hz 주기로 계산하며, 원본 지도 정합 시각을 `/localization/fused_map_stamp`로 함께 발행합니다. 지도 정합 시각이 250 ms보다 오래되면 융합 출력을 중지합니다. 차속은 VESC 회전수에서 얻고, 회전수 샘플 사이에는 선택된 속도 목표로 가감속을 예측합니다. 50 ms 이내의 MID-360 자이로 각속도를 TF로 차체 좌표에 맞춰 사용합니다. 자이로를 사용할 수 없거나 예측 간격이 길면 적용된 서보 명령을 실측 보정값으로 환산한 조향각으로 회전을 예측합니다.
 
 ## 가상 센서를 사용한 기존 오프라인 실험
 

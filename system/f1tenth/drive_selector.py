@@ -1,5 +1,5 @@
 """Physical-unit command selection shared by the AGX gate and offline tests."""
-from dataclasses import dataclass, fields
+from dataclasses import dataclass
 from math import isfinite
 
 
@@ -40,6 +40,16 @@ class HardwareLimits:
                 and self.auto_servo_gain != 0 and self.manual_servo_gain != 0
                 and self.controller_id == int(self.controller_id)):
             raise ValueError('Drive calibration falls outside the indoor operating envelope')
+        pid_min = config.get('speed_pid_min_erpm', 0.)
+        if type(pid_min) not in (int, float) or not 0 <= pid_min <= self.auto_erpm_limit:
+            raise ValueError('Invalid speed PID minimum ERPM')
+        self.min_start_speed = pid_min / abs(self.wheel_erpm_per_mps)
+        if self.min_start_speed > self.auto_speed_mps:
+            raise ValueError('Speed PID minimum exceeds the autonomous speed limit')
+        hold = config.get('auto_command_hold_s', .25)
+        if type(hold) not in (int, float) or not .25 <= hold <= .30:
+            raise ValueError('auto_command_hold_s must be between 0.25 and 0.30 seconds')
+        self.auto_command_hold_s = hold
 
 
 def clamp(value, low, high):
@@ -57,18 +67,21 @@ class DriveSelector:
     def __init__(self, limits):
         self.limits = limits
         self.joy = self.wheel = self.manual_command = self.auto_command = None
+        self.selected_auto_command = None
         self.armed = self.saw_neutral = self.auto_blocked = False
 
     def disarm(self):
         self.armed = self.saw_neutral = False
+        self.selected_auto_command = None
         self.auto_blocked = True
 
     @staticmethod
     def fresh(item, now, limit):
         return item is not None and 0 <= now - item[0] <= limit
 
-    def operator(self, controls, now):
-        previous = self.joy[1] if self.fresh(self.joy, now, self.JOY_TIMEOUT) else None
+    def operator(self, controls, now, *, received_at=None):
+        received_at = now if received_at is None else received_at
+        previous = self.joy[1] if self.fresh(self.joy, received_at, self.JOY_TIMEOUT) else None
         if previous is None or controls is None or controls.stop:
             self.disarm()
         self.joy = (now, controls) if controls is not None else None
@@ -79,8 +92,10 @@ class DriveSelector:
         if (self.saw_neutral and previous is not None and controls.arm
                 and not previous.arm and not (controls.auto or controls.manual)):
             self.armed = True
+
         if not controls.auto:
             self.auto_blocked = False
+            self.selected_auto_command = None
         elif controls.manual:
             self.auto_blocked = True
 
@@ -101,7 +116,13 @@ class DriveSelector:
         if self.auto_command is None and self.joy is not None and self.joy[1].auto:
             self.auto_blocked = True
 
-    def output(self, now):
+    def auto_output(self, mode, speed, angle):
+        limits = self.limits
+        target = max(speed*limits.wheel_erpm_per_mps, -limits.auto_erpm_limit)
+        servo = limits.auto_servo_center + limits.auto_servo_gain*angle
+        return DriveOutput(mode, target, clamp(servo, limits.servo_min, limits.servo_max))
+
+    def output(self, now, *, auto_map_ready=True):
         limits = self.limits
         stop = DriveOutput('stop', 0., limits.manual_servo_center)
         if (not self.fresh(self.joy, now, self.JOY_TIMEOUT)
@@ -119,12 +140,15 @@ class DriveSelector:
                                clamp(servo, limits.servo_min, limits.servo_max))
         if not operator.auto or operator.manual or self.auto_blocked:
             return stop
-        if (not self.fresh(self.auto_command, now, self.COMMAND_TIMEOUT)
+        timeout = (limits.auto_command_hold_s if self.auto_command is self.selected_auto_command
+                   else self.COMMAND_TIMEOUT)
+        if (not self.fresh(self.auto_command, now, timeout)
                 or self.wheel[1] < -limits.auto_erpm_limit
                 or self.wheel[1] > 200.):
             self.auto_blocked = True
             return stop
+        if not auto_map_ready:
+            return stop
         _, speed, angle = self.auto_command
-        target = max(speed*limits.wheel_erpm_per_mps, -limits.auto_erpm_limit)
-        servo = limits.auto_servo_center + limits.auto_servo_gain*angle
-        return DriveOutput('auto', target, clamp(servo, limits.servo_min, limits.servo_max))
+        self.selected_auto_command = self.auto_command
+        return self.auto_output('auto', speed, angle)

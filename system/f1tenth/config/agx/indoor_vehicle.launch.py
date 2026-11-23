@@ -2,6 +2,7 @@
 from pathlib import Path
 import sys
 
+import yaml
 from launch import LaunchDescription
 from launch.actions import DeclareLaunchArgument, ExecuteProcess, OpaqueFunction, SetEnvironmentVariable, Shutdown
 from launch.substitutions import LaunchConfiguration
@@ -28,15 +29,20 @@ def generate_launch_description():
             ExecuteProcess(cmd=[sys.executable, '-m', 'system.f1tenth.ros_drive_selector',
                                 '--ros-args', '-p', f'manual_config:={manual}',
                                 '-p', f'calibration_file:={config}', '-p', f'hardware:={hardware}',
+                                '-p', ['odometry_fusion:=', LaunchConfiguration('odometry_fusion')],
                                 '-p', 'use_sim_time:=false'], cwd=str(repo), output='screen',
                            on_exit=Shutdown()),
         ]
         if hardware == 'true':
+            vesc_params = {f'{mode}_{bound}': 0.
+                           for mode in ('current', 'brake', 'duty_cycle', 'position')
+                           for bound in ('min', 'max')}
+            if LaunchConfiguration('vesc_can_forward').perform(context) == 'true':
+                profile = yaml.safe_load(Path(config).read_text())
+                vesc_params['can_forward_id'] = int(profile['controller_id'])
             actions.append(Node(
                 package='vesc_driver', executable='vesc_driver_node', namespace='vesc', name='vesc_driver',
-                parameters=[manual, clock, {f'{mode}_{bound}': 0.
-                            for mode in ('current', 'brake', 'duty_cycle', 'position')
-                            for bound in ('min', 'max')}],
+                parameters=[manual, clock, vesc_params],
                 remappings=[(f'commands/motor/{mode}', f'/drive/disabled/{mode}')
                             for mode in ('current', 'brake', 'duty_cycle', 'position')],
                 output='screen', on_exit=Shutdown(),
@@ -47,6 +53,8 @@ def generate_launch_description():
         DeclareLaunchArgument('manual_config'),
         DeclareLaunchArgument('calibration_file', default_value=str(Path(__file__).parent / 'indoor_drive.yaml')),
         DeclareLaunchArgument('hardware', default_value='false'),
+        DeclareLaunchArgument('odometry_fusion', default_value='false', choices=['true', 'false']),
+        DeclareLaunchArgument('vesc_can_forward', default_value='false', choices=['true', 'false']),
         SetEnvironmentVariable('SDL_VIDEODRIVER', 'offscreen'),
         OpaqueFunction(function=nodes),
     ])
