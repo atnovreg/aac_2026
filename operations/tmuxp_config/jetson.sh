@@ -30,6 +30,14 @@ check_config() {
        odometry_fusion=true ;;
     *) echo 'AAC_ODOM_FUSION must be 0 or 1.' >&2; return 1 ;;
   esac
+  map_pose_topic=/localization/odom
+  case "$AAC_MAP_LOCALIZER" in
+    fastlio) ;;
+    ndt)
+      $odometry_fusion && [[ -r "$AAC_NDT_SETUP" ]] || { echo 'NDT needs odometry fusion and its built overlay.' >&2; return 1; }
+      map_pose_topic=/ndt/map_odom ;;
+    *) echo 'AAC_MAP_LOCALIZER must be fastlio or ndt.' >&2; return 1 ;;
+  esac
   if [[ "$AAC_RECORD_RUN" != 0 && "$AAC_RECORD_RUN" != 1 ]]; then
     echo 'AAC_RECORD_RUN must be 0 or 1.' >&2
     return 1
@@ -148,7 +156,8 @@ case "$action" in
     exec ros2 launch "$AAC_REPO/system/f1tenth/config/agx/mid360.launch.py"
     ;;
   localization)
-    localization_args=(max_lidar_age_s:=0.25)
+    if [[ "$AAC_MAP_LOCALIZER" == ndt ]]; then source "$AAC_NDT_SETUP"; fi
+    localization_args=(max_lidar_age_s:=0.25 "map_localizer:=$AAC_MAP_LOCALIZER")
     if $builtin_autonomy && [[ "$AAC_AUTONOMY_HARDWARE" == 1 ]]; then
       localization_args+=(point_filter_num:=6)
     fi
@@ -191,7 +200,7 @@ case "$action" in
       fi
       exec ros2 launch "$AAC_REPO/system/f1tenth/config/agx/indoor_vehicle.launch.py" \
         "manual_config:=$AAC_MANUAL_CONFIG" "calibration_file:=$AAC_AUTONOMY_PROFILE" \
-        "hardware:=$hardware" "vesc_can_forward:=$vesc_can_forward" "odometry_fusion:=$odometry_fusion"
+        "hardware:=$hardware" "vesc_can_forward:=$vesc_can_forward" "odometry_fusion:=$odometry_fusion" "map_pose_topic:=$map_pose_topic"
     fi
     if [[ "$AAC_RUN_MODE" == autonomy ]]; then exec "$AAC_VEHICLE_START"; fi
     echo 'PREPARE: existing manual-only PS5/VESC launch, disarmed on startup.'
@@ -200,10 +209,11 @@ case "$action" in
   record-sensors)
     fusion_topics=()
     if $odometry_fusion; then
-      fusion_topics=(/localization/fastlio_odom /localization/vehicle_odom /localization/fused_odom)
+      fusion_topics=(/localization/vehicle_odom /localization/fused_odom /localization/fused_map_stamp)
+      if [[ "$AAC_MAP_LOCALIZER" == fastlio ]]; then fusion_topics+=(/localization/fastlio_odom); fi
     fi
     exec ros2 bag record -o "$AAC_RUN_DIR/sensors" /livox/lidar /livox/imu /tf /tf_static /initialpose \
-      /localization/odom /mpcc/state "${fusion_topics[@]}"
+      "$map_pose_topic" /mpcc/state "${fusion_topics[@]}"
     ;;
   record-vehicle)
     if $builtin_autonomy; then

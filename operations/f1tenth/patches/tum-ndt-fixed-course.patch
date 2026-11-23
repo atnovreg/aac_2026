@@ -1,0 +1,103 @@
+--- a/include/scanmatcher/scanmatcher_component.h
++++ b/include/scanmatcher/scanmatcher_component.h
+@@ -56,4 +56,6 @@
+ #include <geometry_msgs/msg/transform_stamped.hpp>
+ #include <nav_msgs/msg/path.hpp>
++#include <nav_msgs/msg/odometry.hpp>
++#include <geometry_msgs/msg/pose_with_covariance_stamped.hpp>
+
+ #include <lidarslam_msgs/msg/map_array.hpp>
+@@ -153,4 +155,7 @@
+
+     std::string map_path_;
++    rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr course_odom_;
++    rclcpp::Subscription<geometry_msgs::msg::PoseWithCovarianceStamped>::SharedPtr course_seed_;
++    int64_t course_seed_stamp_{0};
+
+     // map
+--- a/src/scanmatcher_component.cpp
++++ b/src/scanmatcher_component.cpp
+@@ -82,4 +82,27 @@
+   declare_parameter("map_path", "/map/map.pcd");
+   get_parameter("map_path", map_path_);
++  if (declare_parameter<bool>("fixed_course_map", false)) {
++    if (registration_method_ != "NDT") throw std::invalid_argument("Fixed course mode requires NDT");
++    course_odom_ = create_publisher<nav_msgs::msg::Odometry>("ndt/map_odom", 5);
++    const auto floor = declare_parameter<std::vector<double>>("course_floor", {0., 0., 0.});
++    if (floor.size() != 3) throw std::invalid_argument("Expected three floor plane coefficients");
++    course_seed_ = create_subscription<geometry_msgs::msg::PoseWithCovarianceStamped>(
++      "initialpose", 1, [this, floor](geometry_msgs::msg::PoseWithCovarianceStamped::ConstSharedPtr msg) {
++        if (msg->header.frame_id != global_frame_id_) return;
++        auto pose = msg->pose.pose;
++        const auto & q = pose.orientation;
++        const auto norm = q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w;
++        if (!std::isfinite(pose.position.x) || !std::isfinite(pose.position.y) ||
++            !std::isfinite(pose.position.z) || !std::isfinite(norm) || std::abs(std::sqrt(norm) - 1.) > .001) return;
++        const auto stamp = rclcpp::Time(msg->header.stamp).nanoseconds();
++        const auto age = now().nanoseconds() - stamp;
++        if (stamp <= course_seed_stamp_ || age < -50000000 || age > 350000000) return;
++        course_seed_stamp_ = stamp;
++        pose.position.z = floor[0]*pose.position.x + floor[1]*pose.position.y + floor[2] + .055;
++        corrent_pose_stamped_.header = msg->header;
++        corrent_pose_stamped_.pose = pose;
++        initial_pose_received_ = true;
++      });
++  }
+
+   std::cout << "registration_method:" << registration_method_ << std::endl;
+@@ -161,5 +184,5 @@
+     [this](const typename geometry_msgs::msg::PoseStamped::SharedPtr msg) -> void
+     {
+-      if (msg->header.frame_id != global_frame_id_) {
++      if (course_odom_ || msg->header.frame_id != global_frame_id_) {
+         RCLCPP_WARN(get_logger(), "This initial_pose is not in the global frame");
+         return;
+@@ -179,4 +202,5 @@
+     [this](const typename sensor_msgs::msg::PointCloud2::SharedPtr msg) -> void
+     {
++      if (course_odom_ && rclcpp::Time(msg->header.stamp).nanoseconds() < course_seed_stamp_) return;
+       if (initial_pose_received_) {
+         sensor_msgs::msg::PointCloud2 transformed_msg;
+@@ -216,5 +240,7 @@
+           RCLCPP_INFO(get_logger(), "loading map");
+           pcl::PointCloud<pcl::PointXYZI>::Ptr cloud_ptr(new pcl::PointCloud<pcl::PointXYZI>());
+-          pcl::io::loadPCDFile(map_path_, *cloud_ptr);
++          if (pcl::io::loadPCDFile(map_path_, *cloud_ptr) < 0 || cloud_ptr->empty()) {
++            throw std::runtime_error("Could not load NDT map: " + map_path_);
++          }
+
+           initial_cloud_received_ = true;
+@@ -223,5 +249,6 @@
+           pcl::PointCloud<pcl::PointXYZI>::Ptr transformed_cloud_ptr(
+             new pcl::PointCloud<pcl::PointXYZI>());
+-          pcl::transformPointCloud(*cloud_ptr, *transformed_cloud_ptr, sim_trans);
++          if (course_odom_) transformed_cloud_ptr = cloud_ptr;
++          else pcl::transformPointCloud(*cloud_ptr, *transformed_cloud_ptr, sim_trans);
+           registration_->setInputTarget(transformed_cloud_ptr);
+
+@@ -320,4 +347,5 @@
+   voxel_grid.setInputCloud(cloud_ptr);
+   voxel_grid.filter(*filtered_cloud_ptr);
++  if (course_odom_ && filtered_cloud_ptr->size() < 6) return;
+   registration_->setInputSource(filtered_cloud_ptr);
+
+@@ -349,5 +377,19 @@
+   Eigen::Matrix4f final_transformation = registration_->getFinalTransformation();
+
++  if (course_odom_) {
++    if (!registration_->hasConverged() || !final_transformation.allFinite()) return;
++    const auto * ndt = static_cast<pclomp::NormalDistributionsTransform<pcl::PointXYZI, pcl::PointXYZI>*>(registration_.get());
++    const double probability = ndt->getTransformationProbability();
++    if (!std::isfinite(probability) || probability <= 0.) return;
++  }
+   publishMapAndPose(cloud_ptr, final_transformation, stamp);
++  if (course_odom_) {
++    nav_msgs::msg::Odometry odom;
++    odom.header = corrent_pose_stamped_.header;
++    odom.header.frame_id = global_frame_id_;
++    odom.child_frame_id = robot_frame_id_;
++    odom.pose.pose = corrent_pose_stamped_.pose;
++    course_odom_->publish(odom);
++  }
+
+   if (!debug_flag_) {return;}

@@ -3,7 +3,7 @@ from collections import deque
 from math import atan2, isfinite
 
 from ackermann_msgs.msg import AckermannDriveStamped
-from geometry_msgs.msg import PoseStamped
+from geometry_msgs.msg import PoseStamped, PoseWithCovarianceStamped
 from nav_msgs.msg import Odometry, Path
 import numpy as np
 import rclpy
@@ -79,6 +79,8 @@ class FusionNode(Node):
         self.wheel = self.drive = self.pending = self.filter = None
         self.used_wheel = self.last_map = self.last_raw = self.last_tick = 0
         self.z = self.vehicle_z = 0.
+        if self.declare_parameter('reset_on_initial_pose', False).value:
+            self.create_subscription(PoseWithCovarianceStamped, '/initialpose', self.on_initial_pose, 1)
         self.create_timer(.02, self.on_tick)
         self.create_timer(.2, self.publish_paths)
 
@@ -91,6 +93,19 @@ class FusionNode(Node):
         if stamp > self.last_raw and msg.header.frame_id == MAP_FRAME:
             self.last_raw = stamp
             self.raw_path.append(msg)
+
+    def on_initial_pose(self, msg):
+        stamp = self.read_stamp(msg)
+        if msg.header.frame_id == MAP_FRAME and stamp > self.last_map:
+            pose = msg.pose.pose
+            try:
+                transform_matrix(pose.position, pose.orientation)
+            except ValueError:
+                return
+            self.last_map = stamp
+            self.pending = self.filter = None
+            self.fused_path.clear()
+            self.vehicle_path.clear()
 
     def on_map(self, msg):
         stamp = self.read_stamp(msg)

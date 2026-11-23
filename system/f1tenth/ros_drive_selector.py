@@ -55,6 +55,7 @@ def main():
         mode = node.create_publisher(String, '/drive/mode', 1)
         fusion = node.declare_parameter('odometry_fusion', False).value
         applied = node.create_publisher(AckermannDriveStamped, '/drive/applied', 10) if fusion else None
+        map_pose_topic = node.resolve_topic_name(node.declare_parameter('map_pose_topic', '/localization/odom').value)
         if fusion:
             from navigation.localization3d.odom_fusion import MAX_MAP_AGE_NS
             anchor_history_ns = round(limits.auto_command_hold_s * 1e9)
@@ -102,7 +103,7 @@ def main():
             stamp = msg.time_ref.sec * 1_000_000_000 + msg.time_ref.nanosec
             prediction = msg.header.stamp.sec * 1_000_000_000 + msg.header.stamp.nanosec
             now = node.get_clock().now().nanoseconds
-            if (msg.header.frame_id == 'indoor_map' and msg.source == '/localization/odom'
+            if (msg.header.frame_id == 'indoor_map' and msg.source == map_pose_topic
                     and 0 < stamp <= prediction <= now and now - prediction <= anchor_history_ns):
                 # Keep the source stamp long enough to recognize an expired map on a held command.
                 for key in tuple(anchors):

@@ -132,3 +132,18 @@ bash ../../operations/f1tenth/run.sh python "$PWD/prepare.py" \
 2026-11-04 PC·Nano 기준 실험에서는 가상 한 바퀴와 3D 추정 상태의 MPCC 전달을 확인했습니다. 같은 voxel 지도·센서 월드를 사용한 유리한 조건이며 실측 정확도를 뜻하지 않습니다. Nano의 전체 반복 평균은 약 74ms로 20ms 실시간 제어를 입증하지 못했습니다. 센서·solver 가정과 모든 기존 입력 값·해시는 유지했습니다.
 
 기존 전체 실험 설명은 본체 `log/f1tenth/cleanup-20261109/before/navigation/localization3d/README.md`, 과거 결과는 `operations/f1tenth/archive/localization_results`에 보존했습니다. AGX 배포·실측 센서 보정·실차 연결은 별도 작업입니다.
+
+### TUM NDT를 주행 위치 입력으로 사용
+
+Jetson에서는 `AAC_MAP_LOCALIZER=ndt`, `AAC_ODOM_FUSION=1`과 빌드된 오버레이의
+`AAC_NDT_SETUP`을 설정한다. 코스 좌표의 원본 `map.pcd`와 `map_evidence.npz`를 사용한다.
+RViz의 `2D Pose Estimate`로 현재 위치와 방향을 지정하면 지도 평면에서 초기 높이를 구한다.
+이전 설정은 `AAC_MAP_LOCALIZER=fastlio`로 선택한다.
+
+NDT 모드는 TUM RoboRacer-3DLiDAR의 `scanmatcher_custom`에
+[고정 지도 패치](../../operations/f1tenth/patches/tum-ndt-fixed-course.patch)를 적용한 빌드가 필요하다
+(기준 리비전 `6670d0920db55d231b0a4d43cb382e816125e168`).
+패키지 디렉터리에서 `patch -p1 < /path/to/tum-ndt-fixed-course.patch`를 실행하고
+ROS 및 TUM 의존성을 source한 작업공간에서 `colcon build --packages-up-to scanmatcher_custom`로 빌드한다.
+실제 정합 결과는 `/ndt/map_odom`, 현재 위치 예측은 `/localization/fused_odom`,
+제어기가 확인하는 마지막 지도 측정 시각은 `/localization/fused_map_stamp`로 전달된다.

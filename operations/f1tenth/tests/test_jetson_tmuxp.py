@@ -219,6 +219,19 @@ class JetsonTmuxpTests(unittest.TestCase):
         for topic in ('/localization/fastlio_odom', '/localization/vehicle_odom', '/localization/fused_odom'):
             self.assertIn(topic, self.read_calls()[-1]['args'])
 
+    def test_ndt_uses_the_same_map_source_as_the_vehicle(self):
+        env = self.indoor_autonomy_env()
+        overlay = self.root / 'ndt.bash'
+        overlay.touch()
+        env.update(AAC_ODOM_FUSION='1', AAC_MAP_LOCALIZER='ndt', AAC_NDT_SETUP=str(overlay))
+        for pane, arg in [('localization', 'map_localizer:=ndt'),
+                          ('vehicle', 'map_pose_topic:=/ndt/map_odom')]:
+            result = self.run_script(RUNNER, pane, **env)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn(arg, self.read_calls()[-1]['args'])
+        self.assertNotEqual(self.run_script(RUNNER, 'localization',
+                            **dict(env, AAC_ODOM_FUSION='0')).returncode, 0)
+
     def test_autonomy_layout_and_csv_follow_recording_choice(self):
         import yaml
         env = self.indoor_autonomy_env()

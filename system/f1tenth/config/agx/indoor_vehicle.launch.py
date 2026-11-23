@@ -30,6 +30,7 @@ def generate_launch_description():
                                 '--ros-args', '-p', f'manual_config:={manual}',
                                 '-p', f'calibration_file:={config}', '-p', f'hardware:={hardware}',
                                 '-p', ['odometry_fusion:=', LaunchConfiguration('odometry_fusion')],
+                                '-p', ['map_pose_topic:=', LaunchConfiguration('map_pose_topic')],
                                 '-p', 'use_sim_time:=false'], cwd=str(repo), output='screen',
                            on_exit=Shutdown()),
         ]
@@ -53,6 +54,7 @@ def generate_launch_description():
         DeclareLaunchArgument('manual_config'),
         DeclareLaunchArgument('calibration_file', default_value=str(Path(__file__).parent / 'indoor_drive.yaml')),
         DeclareLaunchArgument('hardware', default_value='false'),
+        DeclareLaunchArgument('map_pose_topic', default_value='/localization/odom'),
         DeclareLaunchArgument('odometry_fusion', default_value='false', choices=['true', 'false']),
         DeclareLaunchArgument('vesc_can_forward', default_value='false', choices=['true', 'false']),
         SetEnvironmentVariable('SDL_VIDEODRIVER', 'offscreen'),
