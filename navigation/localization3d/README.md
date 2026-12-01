@@ -147,3 +147,39 @@ NDT 모드는 TUM RoboRacer-3DLiDAR의 `scanmatcher_custom`에
 ROS 및 TUM 의존성을 source한 작업공간에서 `colcon build --packages-up-to scanmatcher_custom`로 빌드한다.
 실제 정합 결과는 `/ndt/map_odom`, 현재 위치 예측은 `/localization/fused_odom`,
 제어기가 확인하는 마지막 지도 측정 시각은 `/localization/fused_map_stamp`로 전달된다.
+
+#### Jetson Orin 실차용 CUDA NDT 빌드
+
+실차 CUDA 오버레이는 같은 TUM 리비전의 세 패키지에
+[Jetson CUDA 패치](../../operations/f1tenth/patches/tum-ndt-jetson-cuda.patch)를 적용한다.
+이 패치에 고정 지도 정합 변경이 포함돼 있다. 라이선스 고지는 별도 파일에 보존했다.
+[원본 라이선스 고지](../../operations/f1tenth/patches/tum-ndt-jetson-cuda.LICENSE)
+
+AAC 저장소 최상위에서 실행한다. 오버레이는 새 디렉터리에 빌드한다.
+
+```bash
+aac="$PWD"
+upstream="$(mktemp -d)"
+live="$HOME/f1tenth_ws/live_indoor"
+mkdir -p "$live"
+overlay="$(mktemp -d "$live/ndt-course-cuda.XXXXXXXX")"
+git clone https://github.com/TUM-AVS/RoboRacer-3DLiDAR.git "$upstream"
+git -C "$upstream" checkout --detach 6670d0920db55d231b0a4d43cb382e816125e168
+mkdir "$overlay/src"
+cp -a "$upstream/scanmatcher_custom" \
+  "$upstream/lidarslam_ros2/Thirdparty/ndt_omp_ros2" \
+  "$upstream/lidarslam_ros2/lidarslam_msgs" "$overlay/src/"
+(
+  cd "$overlay/src"
+  git apply "$aac/operations/f1tenth/patches/tum-ndt-jetson-cuda.patch"
+)
+source /opt/ros/humble/setup.bash
+cd "$overlay"
+colcon build --executor sequential --packages-up-to scanmatcher_custom --cmake-args \
+  -DBUILD_TESTING=OFF -DNDT_OMP_ENABLE_CUDA=ON \
+  -DCMAKE_CUDA_COMPILER=/usr/local/cuda/bin/nvcc -DCMAKE_CUDA_ARCHITECTURES=87
+```
+
+빌드 후 `AAC_NDT_SETUP`에 이 오버레이의 `install/setup.bash` 절대 경로를 지정한다.
+실차 기본 경로는 `~/f1tenth_ws/live_indoor/ndt-course/install/setup.bash`다.
+정상 실행 시 Localization 로그에 `NDT DIRECT7 backend: CUDA`가 표시된다.

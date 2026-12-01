@@ -199,6 +199,10 @@ class Controller:
                 self.prediction[stage, :7] = configured_rk4(terminal[:7], terminal[7:], self.config)
                 self.prediction[stage, 7:] = terminal[7:]
 
+    def stage_parameters(self, reference):
+        tangent = reference['tangent']
+        return np.column_stack((reference['center'], -tangent[:, 1], tangent[:, 0]))
+
     def solve(self, state, previous_input, shift=True, actuator_state=None):
         start = time.perf_counter()
         profile = self.config.get('profile_timing', False)
@@ -218,13 +222,13 @@ class Controller:
                 raise ValueError('Invalid current actuator state')
             self.prediction[0, 10:] = memory
         reference = self.track.reference(self.prediction[:, 6])
+        parameters = self.stage_parameters(reference)
         clearance = self.config['vehicle_width'] * self.config['safety_scaling'] / 2
         mark('prediction_and_reference')
         if self.c_batch is None:
             for i in range(self.n+1):
                 self.solver.set(i, 'x', self.prediction[i] / self.scale)
-                tangent = reference['tangent'][i]
-                self.solver.set(i, 'p', np.r_[reference['center'][i], -tangent[1], tangent[0]])
+                self.solver.set(i, 'p', parameters[i])
                 if i:
                     left = reference['width_left'][i] - clearance
                     right = reference['width_right'][i] - clearance
@@ -247,8 +251,6 @@ class Controller:
             right = reference['width_right'] - clearance
             if np.minimum(left[1:], right[1:]).min() <= 0:
                 raise ValueError('Track is too narrow for configured vehicle clearance')
-            tangent = reference['tangent']
-            parameters = np.column_stack((reference['center'], -tangent[:, 1], tangent[:, 0]))
             lower_h = -right
             upper_h = left
             status, prediction, increments, c_timings = self.c_batch.step(

@@ -1,0 +1,963 @@
+diff --git a/ndt_omp_ros2/CMakeLists.txt b/ndt_omp_ros2/CMakeLists.txt
+index 48d47d1..128811a 100644
+--- a/ndt_omp_ros2/CMakeLists.txt
++++ b/ndt_omp_ros2/CMakeLists.txt
+@@ -1,4 +1,4 @@
+-cmake_minimum_required(VERSION 3.5)
++cmake_minimum_required(VERSION 3.10)
+ project(ndt_omp_ros2)
+ 
+ # -mavx causes a lot of errors!!
+@@ -49,48 +49,24 @@ include_directories(
+   include
+ )
+ 
+-add_library(ndt_omp
+-  src/pclomp/voxel_grid_covariance_omp.cpp
+-  src/pclomp/ndt_omp.cpp
+-  src/pclomp/gicp_omp.cpp
+-)
+-
+-add_executable(align
+-  apps/align.cpp
+-)
+-add_dependencies(align
+-  ndt_omp
+-)
+-target_link_libraries(align
+-  ${PCL_LIBRARIES}
+-  ndt_omp
+-)
+-
+-ament_target_dependencies(align
+-  rclcpp
+-)
+-
+-############
+-## INSTAL ##
+-############
+-
+-install(TARGETS 
+-  align
+-  DESTINATION lib/${PROJECT_NAME}
+-)
+-
+-install(
+-  TARGETS
+-    align
+-    ARCHIVE DESTINATION lib
+-    LIBRARY DESTINATION lib
+-    RUNTIME DESTINATION bin
+-)
++option(NDT_OMP_ENABLE_CUDA "Accelerate DIRECT7 NDT derivatives on a CUDA device" OFF)
++set(NDT_OMP_CUDA_AVAILABLE ${NDT_OMP_ENABLE_CUDA})
++configure_file(include/pclomp/ndt_cuda_config.h.in pclomp/ndt_cuda_config.h)
++install(FILES "${CMAKE_CURRENT_BINARY_DIR}/pclomp/ndt_cuda_config.h" DESTINATION include/pclomp)
++if(NDT_OMP_ENABLE_CUDA)
++  enable_language(CUDA)
++  add_library(ndt_cuda_derivatives SHARED src/ndt_cuda_derivatives.cu)
++  target_include_directories(ndt_cuda_derivatives PRIVATE include)
++  set_target_properties(ndt_cuda_derivatives PROPERTIES CUDA_STANDARD 14 CUDA_STANDARD_REQUIRED YES)
++  install(TARGETS ndt_cuda_derivatives LIBRARY DESTINATION lib)
++  ament_export_libraries(ndt_cuda_derivatives)
++endif()
+ 
+ # install headers
+ install(
+   DIRECTORY "include/"
+   DESTINATION include
++  PATTERN "*.in" EXCLUDE
+ )
+ 
+ ament_export_dependencies(rclcpp)
+diff --git a/ndt_omp_ros2/include/pclomp/gicp_omp.h b/ndt_omp_ros2/include/pclomp/gicp_omp.h
+index 70b3517..74d1730 100644
+--- a/ndt_omp_ros2/include/pclomp/gicp_omp.h
++++ b/ndt_omp_ros2/include/pclomp/gicp_omp.h
+@@ -91,14 +91,14 @@ namespace pclomp
+       using PointIndicesConstPtr = pcl::PointIndices::ConstPtr;
+ 
+       using MatricesVector = std::vector<Eigen::Matrix3d, Eigen::aligned_allocator<Eigen::Matrix3d> >;
+-      using MatricesVectorPtr = boost::shared_ptr<MatricesVector>;
+-      using MatricesVectorConstPtr = boost::shared_ptr<const MatricesVector>;
++      using MatricesVectorPtr = std::shared_ptr<MatricesVector>;
++      using MatricesVectorConstPtr = std::shared_ptr<const MatricesVector>;
+ 
+       using InputKdTree = typename pcl::Registration<PointSource, PointTarget>::KdTree;
+       using InputKdTreePtr = typename pcl::Registration<PointSource, PointTarget>::KdTreePtr;
+ 
+-      using Ptr = boost::shared_ptr<GeneralizedIterativeClosestPoint<PointSource, PointTarget> >;
+-      using ConstPtr = boost::shared_ptr<const GeneralizedIterativeClosestPoint<PointSource, PointTarget> >;
++      using Ptr = std::shared_ptr<GeneralizedIterativeClosestPoint<PointSource, PointTarget> >;
++      using ConstPtr = std::shared_ptr<const GeneralizedIterativeClosestPoint<PointSource, PointTarget> >;
+ 
+ 
+       using Vector6d = Eigen::Matrix<double, 6, 1>;
+diff --git a/ndt_omp_ros2/include/pclomp/ndt_cuda_config.h.in b/ndt_omp_ros2/include/pclomp/ndt_cuda_config.h.in
+new file mode 100644
+index 0000000..44ac918
+--- /dev/null
++++ b/ndt_omp_ros2/include/pclomp/ndt_cuda_config.h.in
+@@ -0,0 +1,2 @@
++#pragma once
++#cmakedefine01 NDT_OMP_CUDA_AVAILABLE
+diff --git a/ndt_omp_ros2/include/pclomp/ndt_cuda_derivatives.h b/ndt_omp_ros2/include/pclomp/ndt_cuda_derivatives.h
+new file mode 100644
+index 0000000..236a673
+--- /dev/null
++++ b/ndt_omp_ros2/include/pclomp/ndt_cuda_derivatives.h
+@@ -0,0 +1,42 @@
++#pragma once
++
++#include <cstddef>
++#include <memory>
++#include <vector>
++
++namespace pclomp {
++namespace gpu {
++
++// The PCL map's sparse, ascending linear indices and accepted Gaussians.
++struct Cell {
++  double mean[3];
++  float inverse[9];
++};
++struct Grid {
++  int min[3];
++  int divisions[3];
++  float resolution;
++};
++struct Sample {
++  float source[3];
++  float transformed[3];
++};
++struct Angles {
++  float jacobian[8][3];
++  float hessian[15][3];
++};
++
++class Derivatives {
++public:
++  Derivatives();
++  ~Derivatives();
++  void upload(const Grid& grid, const std::vector<int>& keys, const std::vector<Cell>& cells);
++  bool evaluate(const std::vector<Sample>& samples, const Angles& angles, double d1, float d2,
++                bool need_hessian, double (&terms)[43]);
++private:
++  struct State;
++  std::unique_ptr<State> state_;
++};
++
++}  // namespace gpu
++}  // namespace pclomp
+diff --git a/ndt_omp_ros2/include/pclomp/ndt_omp.h b/ndt_omp_ros2/include/pclomp/ndt_omp.h
+index aae1f25..8d14ef9 100644
+--- a/ndt_omp_ros2/include/pclomp/ndt_omp.h
++++ b/ndt_omp_ros2/include/pclomp/ndt_omp.h
+@@ -44,6 +44,10 @@
+ #include <pcl/registration/registration.h>
+ #include <pcl/search/impl/search.hpp>
+ #include "voxel_grid_covariance_omp.h"
++#include "ndt_cuda_config.h"
++#if NDT_OMP_CUDA_AVAILABLE
++#include "ndt_cuda_derivatives.h"
++#endif
+ 
+ #include <unsupported/Eigen/NonLinearOptimization>
+ 
+@@ -95,8 +99,8 @@ namespace pclomp
+ 
+ 	public:
+ 
+-		typedef boost::shared_ptr< NormalDistributionsTransform<PointSource, PointTarget> > Ptr;
+-		typedef boost::shared_ptr< const NormalDistributionsTransform<PointSource, PointTarget> > ConstPtr;
++		typedef std::shared_ptr< NormalDistributionsTransform<PointSource, PointTarget> > Ptr;
++		typedef std::shared_ptr< const NormalDistributionsTransform<PointSource, PointTarget> > ConstPtr;
+ 
+ 
+ 		/** \brief Constructor.
+@@ -107,6 +111,18 @@ namespace pclomp
+ 		/** \brief Empty destructor */
+ 		virtual ~NormalDistributionsTransform() {}
+ 
++#if NDT_OMP_CUDA_AVAILABLE
++    void setUseCuda(bool enabled) {
++      if (enabled && !gpu_) {
++        gpu_.reset(new gpu::Derivatives);
++        cuda_map_dirty_ = true;
++      } else if (!enabled) {
++        gpu_.reset();
++      }
++    }
++    std::size_t getCudaEvaluations() const { return cuda_evaluations_; }
++#endif
++
+     void setNumThreads(int n) {
+       num_threads_ = n;
+     }
+@@ -275,6 +291,9 @@ namespace pclomp
+ 			target_cells_.setInputCloud(target_);
+ 			// Initiate voxel structure.
+ 			target_cells_.filter(true);
++#if NDT_OMP_CUDA_AVAILABLE
++      cuda_map_dirty_ = true;
++#endif
+ 		}
+ 
+ 		/** \brief Compute derivatives of probability function w.r.t. the transformation vector.
+@@ -488,6 +507,12 @@ namespace pclomp
+ 		/** \brief The second order derivative of the transformation of a point w.r.t. the transform vector, \f$ H_E \f$ in Equation 6.20 [Magnusson 2009]. */
+   //      Eigen::Matrix<double, 18, 6> point_hessian_;
+ 
++#if NDT_OMP_CUDA_AVAILABLE
++    std::unique_ptr<gpu::Derivatives> gpu_;
++    bool cuda_map_dirty_ = true;
++    std::size_t cuda_evaluations_ = 0;
++    std::vector<gpu::Sample> cuda_samples_;
++#endif
+     int num_threads_;
+ 
+ 	public:
+diff --git a/ndt_omp_ros2/include/pclomp/ndt_omp_impl.hpp b/ndt_omp_ros2/include/pclomp/ndt_omp_impl.hpp
+index ac65e40..3169575 100644
+--- a/ndt_omp_ros2/include/pclomp/ndt_omp_impl.hpp
++++ b/ndt_omp_ros2/include/pclomp/ndt_omp_impl.hpp
+@@ -114,6 +114,9 @@ pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeTransform
+ 
+   double score = 0;
+   double delta_p_norm;
++  Eigen::Matrix<double, 6, 1> previous_update = Eigen::Matrix<double, 6, 1>::Zero ();
++  int consecutive_returns = 0;
++  bool refine_step = false;
+ 
+   // Calculate derivates of initial transform vector, subsequent derivative calculations are done in the step length determination.
+   score = computeDerivatives (score_gradient, hessian, output, p);
+@@ -139,9 +142,19 @@ pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeTransform
+     }
+ 
+     delta_p.normalize ();
+-    delta_p_norm = computeStepLengthMT (p, delta_p, delta_p_norm, step_size_, transformation_epsilon_ / 2, score, score_gradient, hessian, output);
++    const double step_min = transformation_epsilon_ / 2;
++    const double proposed = std::max (step_min, std::min (delta_p_norm, step_size_));
++    delta_p_norm = computeStepLengthMT (p, delta_p, proposed, refine_step ? step_size_ : proposed,
++                                       refine_step ? step_min : proposed, score, score_gradient, hessian, output);
+     delta_p *= delta_p_norm;
+ 
++    // A,B,A,B,A revisits three poses two steps apart: two complete round trips.
++    const bool returned = nr_iterations_ && delta_p_norm >= transformation_epsilon_ &&
++        previous_update.norm () >= transformation_epsilon_ &&
++        (previous_update + delta_p).norm () < transformation_epsilon_;
++    consecutive_returns = returned ? consecutive_returns + 1 : 0;
++    refine_step = refine_step || consecutive_returns >= 3;
++    previous_update = delta_p;
+ 
+     transformation_ = (Eigen::Translation<float, 3> (static_cast<float> (delta_p (0)), static_cast<float> (delta_p (1)), static_cast<float> (delta_p (2))) *
+                        Eigen::AngleAxis<float> (static_cast<float> (delta_p (3)), Eigen::Vector3f::UnitX ()) *
+@@ -187,6 +200,56 @@ pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeDerivativ
+ 	hessian.setZero();
+ 	double score = 0;
+ 
++#if NDT_OMP_CUDA_AVAILABLE
++  if (gpu_ && search_method == DIRECT7) {
++    if (cuda_map_dirty_) {
++      gpu::Grid grid{};
++      grid.resolution = resolution_;
++      const auto minimum = target_cells_.getMinBoxCoordinates();
++      const auto divisions = target_cells_.getNrDivisions();
++      for (int k = 0; k < 3; ++k) {
++        grid.min[k] = minimum[k];
++        grid.divisions[k] = divisions[k];
++      }
++      std::vector<int> keys;
++      std::vector<gpu::Cell> cells;
++      for (const auto& entry : target_cells_.getLeaves()) {
++        const auto& leaf = entry.second;
++        if (leaf.getPointCount() < target_cells_.getMinPointPerVoxel()) continue;
++        keys.push_back(static_cast<int>(entry.first));
++        gpu::Cell cell{};
++        for (int k = 0; k < 3; ++k) {
++          cell.mean[k] = leaf.mean_[k];
++          for (int j = 0; j < 3; ++j) cell.inverse[k*3+j] = leaf.icov_(k,j);
++        }
++        cells.push_back(cell);
++      }
++      gpu_->upload(grid, keys, cells);
++      cuda_map_dirty_ = false;
++    }
++    computeAngleDerivatives(p, compute_hessian);
++    gpu::Angles angles{};
++    for (int k = 0; k < 3; ++k) {
++      for (int i = 0; i < 8; ++i) angles.jacobian[i][k] = j_ang(i,k);
++      if (compute_hessian)
++        for (int i = 0; i < 15; ++i) angles.hessian[i][k] = h_ang(i,k);
++    }
++    cuda_samples_.resize(input_->size());
++    for (std::size_t i = 0; i < input_->size(); ++i) {
++      const auto& src = input_->points[i];
++      const auto& dst = trans_cloud.points[i];
++      cuda_samples_[i] = {{src.x, src.y, src.z}, {dst.x, dst.y, dst.z}};
++    }
++    double terms[43];
++    if (gpu_->evaluate(cuda_samples_, angles, gauss_d1_, gauss_d2_, compute_hessian, terms))
++      ++cuda_evaluations_;
++    for (int i = 0; i < 6; ++i) {
++      score_gradient(i) = terms[1+i];
++      for (int j = 0; j < 6; ++j) hessian(i,j) = terms[7+6*i+j];
++    }
++    return terms[0];
++  }
++#endif
+   std::vector<double> scores(num_threads_);
+   std::vector<Eigen::Matrix<double, 6, 1>, Eigen::aligned_allocator<Eigen::Matrix<double, 6, 1>>> score_gradients(num_threads_);
+   std::vector<Eigen::Matrix<double, 6, 6>, Eigen::aligned_allocator<Eigen::Matrix<double, 6, 6>>> hessians(num_threads_);
+@@ -800,7 +863,7 @@ pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeStepLengt
+   double g_u = auxilaryFunction_dPsiMT (d_phi_0, d_phi_0, mu);
+ 
+   // Check used to allow More-Thuente step length calculation to be skipped by making step_min == step_max
+-  bool interval_converged = (step_max - step_min) > 0, open_interval = true;
++  bool interval_converged = step_max <= step_min, open_interval = true;
+ 
+   double a_t = step_init;
+   a_t = std::min (a_t, step_max);
+@@ -833,6 +896,7 @@ pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeStepLengt
+   // Iterate until max number of iterations, interval convergance or a value satisfies the sufficient decrease, Equation 1.1, and curvature condition, Equation 1.2 [More, Thuente 1994]
+   while (!interval_converged && step_iterations < max_step_iterations && !(psi_t <= 0 /*Sufficient Decrease*/ && d_phi_t <= -nu * d_phi_0 /*Curvature Condition*/))
+   {
++    const double previous_step = a_t;
+     // Use auxilary function if interval I is not closed
+     if (open_interval)
+     {
+@@ -847,8 +911,13 @@ pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeStepLengt
+                                    a_t, phi_t, d_phi_t);
+     }
+ 
++    // A degenerate interpolation can yield NaN at a step bound.
++    if (!std::isfinite (a_t))
++      a_t = 0.5 * (a_l + previous_step);
+     a_t = std::min (a_t, step_max);
+     a_t = std::max (a_t, step_min);
++    if (a_t == previous_step)
++      break;
+ 
+     x_t = x + step_dir * a_t;
+ 
+@@ -861,8 +930,8 @@ pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeStepLengt
+     // Done on final cloud to prevent wasted computation
+     transformPointCloud (*input_, trans_cloud, final_transformation_);
+ 
+-    // Updates score, gradient. Values stored to prevent wasted computation.
+-    score = computeDerivatives (score_gradient, hessian, trans_cloud, x_t, false);
++    // Keep the Hessian on the same voxel neighborhood as the score and gradient.
++    score = computeDerivatives (score_gradient, hessian, trans_cloud, x_t, true);
+ 
+     // Calculate phi(alpha_t+)
+     phi_t = -score;
+@@ -906,12 +975,15 @@ pclomp::NormalDistributionsTransform<PointSource, PointTarget>::computeStepLengt
+     step_iterations++;
+   }
+ 
+-  // If inner loop was run then hessian needs to be calculated.
+-  // Hessian is unnessisary for step length determination but gradients are required
+-  // so derivative and transform data is stored for the next iteration.
+-  if (step_iterations)
+-    computeHessian (hessian, trans_cloud, x_t);
+-
++  // No improving step in the allowed interval: keep the current iterate.
++  if (step_max > step_min && (score < -phi_0 || !std::isfinite (score)))
++  {
++    convertTransform (x, final_transformation_);
++    transformPointCloud (*input_, trans_cloud, final_transformation_);
++    x_t = x;
++    score = computeDerivatives (score_gradient, hessian, trans_cloud, x_t, true);
++    return 0;
++  }
+   return (a_t);
+ }
+ 
+diff --git a/ndt_omp_ros2/include/pclomp/voxel_grid_covariance_omp.h b/ndt_omp_ros2/include/pclomp/voxel_grid_covariance_omp.h
+index 4766965..e666155 100644
+--- a/ndt_omp_ros2/include/pclomp/voxel_grid_covariance_omp.h
++++ b/ndt_omp_ros2/include/pclomp/voxel_grid_covariance_omp.h
+@@ -84,8 +84,8 @@ namespace pclomp
+ 
+     public:
+ 
+-      typedef boost::shared_ptr< pcl::VoxelGrid<PointT> > Ptr;
+-      typedef boost::shared_ptr< const pcl::VoxelGrid<PointT> > ConstPtr;
++      typedef std::shared_ptr< pcl::VoxelGrid<PointT> > Ptr;
++      typedef std::shared_ptr< const pcl::VoxelGrid<PointT> > ConstPtr;
+ 
+       /** \brief Simple structure to hold a centroid, covarince and the number of points in a leaf.
+         * Inverse covariance, eigen vectors and engen values are precomputed. */
+diff --git a/ndt_omp_ros2/src/ndt_cuda_derivatives.cu b/ndt_omp_ros2/src/ndt_cuda_derivatives.cu
+new file mode 100644
+index 0000000..b39c43a
+--- /dev/null
++++ b/ndt_omp_ros2/src/ndt_cuda_derivatives.cu
+@@ -0,0 +1,197 @@
++#include "pclomp/ndt_cuda_derivatives.h"
++
++#include <cuda_runtime.h>
++#include <algorithm>
++#include <cmath>
++#include <limits>
++#include <stdexcept>
++#include <string>
++
++namespace pclomp {
++namespace gpu {
++namespace {
++
++void check(cudaError_t error, const char* operation) {
++  if (error != cudaSuccess) {
++    throw std::runtime_error(std::string("NDT CUDA ") + operation + ": " + cudaGetErrorString(error));
++  }
++}
++
++template<typename T>
++struct Buffer {
++  T* data = nullptr;
++  std::size_t capacity = 0;
++  ~Buffer() { cudaFree(data); }
++  void reserve(std::size_t size) {
++    if (size <= capacity) return;
++    T* replacement = nullptr;
++    check(cudaMalloc(&replacement, size * sizeof(T)), "allocate");
++    cudaFree(data);
++    data = replacement;
++    capacity = size;
++  }
++  void upload(const std::vector<T>& host) {
++    reserve(host.size());
++    if (!host.empty()) check(cudaMemcpy(data, host.data(), host.size() * sizeof(T), cudaMemcpyHostToDevice), "upload");
++  }
++};
++
++__device__ float dot3(const float* a, const float* b) {
++  // Eigen's four-lane NEON dot product on Orin reduces (x + z) before y.
++  // Matching its rounding matters when a Newton step crosses a voxel boundary.
++  const float xz = __fadd_rn(__fmul_rn(a[0], b[0]), __fmul_rn(a[2], b[2]));
++  return __fadd_rn(xz, __fmul_rn(a[1], b[1]));
++}
++
++__device__ float column_product(const float* a, const float* b) {
++  const float xy = __fmaf_rn(a[1], b[1], __fmul_rn(a[0], b[0]));
++  return __fmaf_rn(a[2], b[2], xy);
++}
++
++__device__ int lookup(const int* keys, int count, int key) {
++  int lo = 0, hi = count;
++  while (lo < hi) {
++    const int mid = lo + (hi - lo) / 2;
++    if (keys[mid] < key) lo = mid + 1;
++    else hi = mid;
++  }
++  return lo < count && keys[lo] == key ? lo : -1;
++}
++
++// Magnusson equations 6.9, 6.12 and 6.13, using the same float products
++// and double accumulator as NormalDistributionsTransform::updateDerivatives.
++__device__ void accumulate(const Cell& cell, const float* transformed,
++                           const float jac[6][3], const float second[6][3],
++                           double d1, float d2, bool need_hessian, double* sums) {
++  float x[3], weighted_x[3], weighted_jac[6][3], proj[6];
++  for (int k = 0; k < 3; ++k) x[k] = static_cast<float>(transformed[k] - cell.mean[k]);
++  for (int k = 0; k < 3; ++k) {
++    const float col[3] = {cell.inverse[k], cell.inverse[3+k], cell.inverse[6+k]};
++    weighted_x[k] = dot3(x, col);
++  }
++  const float likelihood = static_cast<float>(exp(static_cast<double>(-d2 * dot3(x, weighted_x) * 0.5f)));
++  const float w = d2 * likelihood;
++  if (!(w >= 0.f && w <= 1.f)) return;
++  sums[0] += static_cast<float>(-d1 * likelihood);
++  const float weight = static_cast<float>(w * d1);
++  for (int i = 0; i < 6; ++i) {
++    for (int k = 0; k < 3; ++k) weighted_jac[i][k] = column_product(cell.inverse + 3*k, jac[i]);
++    proj[i] = dot3(x, weighted_jac[i]);
++    sums[1+i] += weight * proj[i];
++  }
++  if (!need_hessian) return;
++  // Symmetric second derivatives of the rotated source point: xx, xy, xz, yy, yz, zz.
++  const int rotational[3][3] = {{0,1,2}, {1,3,4}, {2,4,5}};
++  for (int i = 0; i < 6; ++i) {
++    for (int j = 0; j < 6; ++j) {
++      float curvature = (i >= 3 && j >= 3) ? dot3(weighted_x, second[rotational[i-3][j-3]]) : 0.f;
++      sums[7+6*i+j] += weight * (-d2*proj[i]*proj[j] + curvature + dot3(jac[j], weighted_jac[i]));
++    }
++  }
++}
++
++constexpr int block_size = 128;
++__global__ void derivatives(const Sample* samples, int count, Grid grid, const int* keys,
++                            const Cell* cells, int cell_count, Angles angles, double d1,
++                            float d2, bool need_hessian, double* block_sums) {
++  const int id = blockIdx.x * blockDim.x + threadIdx.x;
++  double sums[43] = {};
++  if (id < count) {
++    const Sample p = samples[id];
++    float jac[6][3] = {{1,0,0},{0,1,0},{0,0,1}};
++    float second[6][3] = {};
++    int row = 0;
++    for (int i = 3; i < 6; ++i)
++      for (int k = i == 3 ? 1 : 0; k < 3; ++k)
++        jac[i][k] = column_product(angles.jacobian[row++], p.source);
++    if (need_hessian) {
++      row = 0;
++      for (int i = 0; i < 6; ++i)
++        for (int k = i < 3 ? 1 : 0; k < 3; ++k)
++          second[i][k] = column_product(angles.hessian[row++], p.source);
++    }
++
++    int origin[3];
++    bool near_grid = true;
++    for (int k = 0; k < 3; ++k) {
++      const double relative = static_cast<double>(floorf(p.transformed[k] / grid.resolution)) - grid.min[k];
++      if (!(relative >= -1. && relative <= grid.divisions[k])) { near_grid = false; break; }
++      origin[k] = static_cast<int>(relative);
++    }
++    if (near_grid) {
++      const int offsets[7][3] = {{0,0,0},{1,0,0},{-1,0,0},{0,1,0},{0,-1,0},{0,0,1},{0,0,-1}};
++      for (int n = 0; n < 7; ++n) {
++        const int x = origin[0] + offsets[n][0], y = origin[1] + offsets[n][1], z = origin[2] + offsets[n][2];
++        if (x < 0 || x >= grid.divisions[0] || y < 0 || y >= grid.divisions[1] || z < 0 || z >= grid.divisions[2]) continue;
++        const int key = x + grid.divisions[0] * (y + grid.divisions[1] * z);
++        const int index = lookup(keys, cell_count, key);
++        if (index >= 0) accumulate(cells[index], p.transformed, jac, second, d1, d2, need_hessian, sums);
++      }
++    }
++  }
++  // A predictable reduction, including masked lanes in the final warp.
++  __shared__ double warp_sums[block_size/32][43];
++  const int lane = threadIdx.x % 32, warp = threadIdx.x / 32;
++  for (int term = 0; term < 43; ++term) {
++    double value = sums[term];
++    for (int distance = 16; distance; distance /= 2)
++      value += __shfl_down_sync(0xffffffff, value, distance);
++    if (lane == 0) warp_sums[warp][term] = value;
++  }
++  __syncthreads();
++  if (threadIdx.x < 43) {
++    double total = 0.;
++    for (int w = 0; w < block_size/32; ++w) total += warp_sums[w][threadIdx.x];
++    block_sums[blockIdx.x * 43 + threadIdx.x] = total;
++  }
++}
++
++}  // namespace
++
++struct Derivatives::State {
++  Grid grid{};
++  Buffer<int> keys;
++  Buffer<Cell> cells;
++  Buffer<Sample> samples;
++  Buffer<double> partial;
++  std::vector<double> host_partial;
++  int count = 0;
++};
++
++Derivatives::Derivatives() : state_(new State) {
++  int devices = 0;
++  check(cudaGetDeviceCount(&devices), "device count");
++  if (!devices) throw std::runtime_error("NDT CUDA requires an available GPU");
++}
++Derivatives::~Derivatives() = default;
++
++void Derivatives::upload(const Grid& grid, const std::vector<int>& keys, const std::vector<Cell>& cells) {
++  if (keys.size() > std::numeric_limits<int>::max() || keys.size() != cells.size())
++    throw std::length_error("invalid NDT CUDA map");
++  state_->keys.upload(keys);
++  state_->cells.upload(cells);
++  state_->grid = grid;
++  state_->count = static_cast<int>(keys.size());
++}
++
++bool Derivatives::evaluate(const std::vector<Sample>& samples, const Angles& angles, double d1, float d2,
++                           bool need_hessian, double (&terms)[43]) {
++  std::fill(terms, terms + 43, 0.);
++  if (samples.empty() || !state_->count) return false;
++  if (samples.size() > std::numeric_limits<int>::max()) throw std::length_error("NDT CUDA scan too large");
++  const int blocks = (samples.size() + block_size - 1) / block_size;
++  state_->samples.upload(samples);
++  state_->host_partial.resize(static_cast<std::size_t>(blocks) * 43);
++  state_->partial.reserve(state_->host_partial.size());
++  derivatives<<<blocks, block_size>>>(state_->samples.data, samples.size(), state_->grid, state_->keys.data,
++      state_->cells.data, state_->count, angles, d1, d2, need_hessian, state_->partial.data);
++  check(cudaGetLastError(), "launch derivatives");
++  check(cudaMemcpy(state_->host_partial.data(), state_->partial.data, state_->host_partial.size() * sizeof(double),
++                   cudaMemcpyDeviceToHost), "read derivatives");
++  for (int b = 0; b < blocks; ++b)
++    for (int i = 0; i < 43; ++i) terms[i] += state_->host_partial[b*43+i];
++  return true;
++}
++
++}  // namespace gpu
++}  // namespace pclomp
+diff --git a/scanmatcher_custom/CMakeLists.txt b/scanmatcher_custom/CMakeLists.txt
+index 4418918..4227bf1 100644
+--- a/scanmatcher_custom/CMakeLists.txt
++++ b/scanmatcher_custom/CMakeLists.txt
+@@ -17,7 +17,7 @@ if(CMAKE_COMPILER_IS_GNUCXX OR CMAKE_CXX_COMPILER_ID MATCHES "Clang")
+ endif()
+ 
+ #SET(CMAKE_BUILD_TYPE "RELEASE")
+-SET(CMAKE_CXX_FLAGS "-O2 -g ${CMAKE_CXX_FLAGS}")
++SET(CMAKE_CXX_FLAGS "-O2 ${CMAKE_CXX_FLAGS}")
+ 
+ # find dependencies
+ find_package(ament_cmake REQUIRED)
+@@ -64,6 +64,7 @@ ament_target_dependencies(scanmatcher_custom_component
+   nav_msgs
+   lidarslam_msgs
+   ndt_omp_ros2
++  pcl_conversions
+ )
+ 
+ add_executable(scanmatcher_node
+diff --git a/scanmatcher_custom/include/scanmatcher/scanmatcher_component.h b/scanmatcher_custom/include/scanmatcher/scanmatcher_component.h
+index ad0ab65..7a71189 100644
+--- a/scanmatcher_custom/include/scanmatcher/scanmatcher_component.h
++++ b/scanmatcher_custom/include/scanmatcher/scanmatcher_component.h
+@@ -44,9 +44,9 @@ extern "C" {
+ #include <tf2_ros/buffer.h>
+ #include <tf2_ros/transform_listener.h>
+ #include <tf2_ros/transform_broadcaster.h>
+-#include <tf2_sensor_msgs/tf2_sensor_msgs.h>
+-#include <tf2_geometry_msgs/tf2_geometry_msgs.h>
+-#include <tf2_eigen/tf2_eigen.h>
++#include <tf2_sensor_msgs/tf2_sensor_msgs.hpp>
++#include <tf2_geometry_msgs/tf2_geometry_msgs.hpp>
++#include <tf2_eigen/tf2_eigen.hpp>
+ 
+ #include <sensor_msgs/msg/point_cloud2.hpp>
+ #include <sensor_msgs/msg/imu.hpp>
+@@ -55,6 +55,8 @@ extern "C" {
+ #include <geometry_msgs/msg/transform.hpp>
+ #include <geometry_msgs/msg/transform_stamped.hpp>
+ #include <nav_msgs/msg/path.hpp>
++#include <nav_msgs/msg/odometry.hpp>
++#include <geometry_msgs/msg/pose_with_covariance_stamped.hpp>
+ 
+ #include <lidarslam_msgs/msg/map_array.hpp>
+ #include "scanmatcher/lidar_undistortion.hpp"
+@@ -67,6 +69,9 @@ extern "C" {
+ #include <pclomp/gicp_omp_impl.hpp>
+ 
+ #include <mutex>
++#include <deque>
++#include <fstream>
++#include <nav_msgs/msg/odometry.hpp>
+ #include <thread>
+ #include <future>
+ 
+@@ -113,6 +118,18 @@ private:
+     rclcpp::Publisher < lidarslam_msgs::msg::MapArray > ::SharedPtr map_array_pub_;
+     rclcpp::Publisher < nav_msgs::msg::Path > ::SharedPtr path_pub_;
+ 
++    struct TimedPose {
++      int64_t stamp;
++      int64_t received;
++      Eigen::Isometry3d world_body;
++    };
++    std::deque<TimedPose> lio_history_;
++    rclcpp::Subscription<nav_msgs::msg::Odometry>::SharedPtr lio_sub_;
++    bool use_lio_seed_{false};
++    Eigen::Isometry3d body_lidar_{Eigen::Isometry3d::Identity()};
++    Eigen::Isometry3d body_base_{Eigen::Isometry3d::Identity()};
++    int64_t scan_end_{0}, last_aligned_end_{0};
++    std::ofstream metrics_;
+     void initializePubSub();
+     void receiveCloud(
+       const pcl::PointCloud < pcl::PointXYZI > ::ConstPtr & input_cloud_ptr,
+@@ -152,6 +169,9 @@ private:
+     bool debug_flag_ {false};
+ 
+     std::string map_path_;
++    rclcpp::Publisher<nav_msgs::msg::Odometry>::SharedPtr course_odom_;
++    rclcpp::Subscription<geometry_msgs::msg::PoseWithCovarianceStamped>::SharedPtr course_seed_;
++    int64_t course_seed_stamp_{0};
+ 
+     // map
+     Eigen::Vector3d previous_position_;
+diff --git a/scanmatcher_custom/src/scanmatcher_component.cpp b/scanmatcher_custom/src/scanmatcher_component.cpp
+index b722562..8452e02 100644
+--- a/scanmatcher_custom/src/scanmatcher_component.cpp
++++ b/scanmatcher_custom/src/scanmatcher_component.cpp
+@@ -1,5 +1,36 @@
+ #include "scanmatcher/scanmatcher_component.h"
+ #include <chrono>
++#include <cstring>
++#include <iomanip>
++
++namespace {
++int64_t lastPoint(const sensor_msgs::msg::PointCloud2& cloud) {
++  for (const auto& field : cloud.fields) {
++    if (field.name != "timestamp" || field.datatype != sensor_msgs::msg::PointField::FLOAT64 ||
++        field.count != 1 || field.offset + sizeof(double) > cloud.point_step ||
++        cloud.is_bigendian || cloud.row_step < uint64_t(cloud.point_step)*cloud.width ||
++        uint64_t(cloud.row_step)*cloud.height > cloud.data.size()) continue;
++    const int64_t start = rclcpp::Time(cloud.header.stamp).nanoseconds();
++    int64_t latest = 0;
++    for (size_t row = 0; row < cloud.height; ++row) {
++      const auto* point = cloud.data.data() + row*cloud.row_step + field.offset;
++      for (size_t col = 0; col < cloud.width; ++col) {
++        double t;
++        std::memcpy(&t, point + col*cloud.point_step, sizeof(t));
++        if (std::isfinite(t) && t >= double(start-1024) && t <= double(start+250000000))
++          latest = std::max(latest, static_cast<int64_t>(t));
++      }
++    }
++    return latest;
++  }
++  return 0;
++}
++int64_t wallNs() {
++  return std::chrono::duration_cast<std::chrono::nanoseconds>(
++      std::chrono::system_clock::now().time_since_epoch()).count();
++}
++}
++
+ 
+ using namespace std::chrono_literals;
+ 
+@@ -81,6 +112,29 @@ ScanMatcherComponent::ScanMatcherComponent(const rclcpp::NodeOptions & options)
+ 
+   declare_parameter("map_path", "/map/map.pcd");
+   get_parameter("map_path", map_path_);
++  if (declare_parameter<bool>("fixed_course_map", false)) {
++    if (registration_method_ != "NDT") throw std::invalid_argument("Fixed course mode requires NDT");
++    course_odom_ = create_publisher<nav_msgs::msg::Odometry>("ndt/map_odom", 5);
++    const auto floor = declare_parameter<std::vector<double>>("course_floor", {0., 0., 0.});
++    if (floor.size() != 3) throw std::invalid_argument("Expected three floor plane coefficients");
++    course_seed_ = create_subscription<geometry_msgs::msg::PoseWithCovarianceStamped>(
++      "initialpose", 1, [this, floor](geometry_msgs::msg::PoseWithCovarianceStamped::ConstSharedPtr msg) {
++        if (msg->header.frame_id != global_frame_id_) return;
++        auto pose = msg->pose.pose;
++        const auto & q = pose.orientation;
++        const auto norm = q.x*q.x + q.y*q.y + q.z*q.z + q.w*q.w;
++        if (!std::isfinite(pose.position.x) || !std::isfinite(pose.position.y) ||
++            !std::isfinite(pose.position.z) || !std::isfinite(norm) || std::abs(std::sqrt(norm) - 1.) > .001) return;
++        const auto stamp = rclcpp::Time(msg->header.stamp).nanoseconds();
++        const auto age = now().nanoseconds() - stamp;
++        if (stamp <= course_seed_stamp_ || age < -50000000 || age > 350000000) return;
++        course_seed_stamp_ = stamp;
++        pose.position.z = floor[0]*pose.position.x + floor[1]*pose.position.y + floor[2] + .055;
++        corrent_pose_stamped_.header = msg->header;
++        corrent_pose_stamped_.pose = pose;
++        initial_pose_received_ = true;
++      });
++  }
+ 
+   std::cout << "registration_method:" << registration_method_ << std::endl;
+   std::cout << "ndt_resolution[m]:" << ndt_resolution << std::endl;
+@@ -112,15 +166,19 @@ ScanMatcherComponent::ScanMatcherComponent(const rclcpp::NodeOptions & options)
+     // ndt_omp
+     ndt->setNeighborhoodSearchMethod(pclomp::DIRECT7);
+     if (ndt_num_threads > 0) {ndt->setNumThreads(ndt_num_threads);}
++#if defined(NDT_OMP_CUDA_AVAILABLE) && NDT_OMP_CUDA_AVAILABLE
++    const bool use_cuda = declare_parameter<bool>("ndt_use_cuda", true);
++    ndt->setUseCuda(use_cuda);
++#else
++    const bool use_cuda = declare_parameter<bool>("ndt_use_cuda", false);
++    if (use_cuda) throw std::runtime_error("ndt_use_cuda requires a CUDA-enabled ndt_omp_ros2 build");
++#endif
++    RCLCPP_INFO(get_logger(), "NDT DIRECT7 backend: %s", use_cuda ? "CUDA" : "OpenMP");
+ 
+     registration_ = ndt;
+ 
+   } else {
+-    pclomp::GeneralizedIterativeClosestPoint<pcl::PointXYZI, pcl::PointXYZI>::Ptr
+-      gicp(new pclomp::GeneralizedIterativeClosestPoint<pcl::PointXYZI, pcl::PointXYZI>());
+-    gicp->setMaxCorrespondenceDistance(gicp_corr_dist_threshold);
+-    gicp->setTransformationEpsilon(1e-8);
+-    registration_ = gicp;
++    throw std::invalid_argument("This benchmark build only supports NDT");
+   }
+ 
+   map_array_msg_.header.frame_id = global_frame_id_;
+@@ -130,6 +188,20 @@ ScanMatcherComponent::ScanMatcherComponent(const rclcpp::NodeOptions & options)
+ 
+   lidar_undistortion_.setScanPeriod(scan_period_);
+ 
++  use_lio_seed_ = declare_parameter<bool>("fastlio_seed", false);
++  if (use_lio_seed_ && use_odom_) throw std::invalid_argument("Select a single NDT motion prior");
++  const auto translation = declare_parameter<std::vector<double>>("lio_extrinsic_t", {0., 0., 0.});
++  const auto rotation = declare_parameter<std::vector<double>>("lio_extrinsic_r", {1.,0.,0.,0.,1.,0.,0.,0.,1.});
++  if (translation.size()!=3 || rotation.size()!=9) throw std::invalid_argument("Invalid LiDAR to IMU calibration");
++  body_lidar_.translation() = Eigen::Map<const Eigen::Vector3d>(translation.data());
++  body_lidar_.linear() = Eigen::Map<const Eigen::Matrix<double,3,3,Eigen::RowMajor>>(rotation.data());
++  if (const char* path=std::getenv("NDT_SEED_LOG")) {
++    metrics_.open(path);
++    if (!metrics_) throw std::runtime_error("Cannot open seed measurements");
++    metrics_ << std::setprecision(12)
++             << "stamp,end_ns,last_end_ns,older_ns,newer_ns,newer_received_ns,seed_at_ns,applied,"
++                "guess_travel_m,guess_angle_deg,initial_error_m,initial_error_deg,iterations,align_ms\n";
++  }
+   initializePubSub();
+ 
+   if (set_initial_pose_) {
+@@ -160,7 +232,7 @@ void ScanMatcherComponent::initializePubSub()
+   auto initial_pose_callback =
+     [this](const typename geometry_msgs::msg::PoseStamped::SharedPtr msg) -> void
+     {
+-      if (msg->header.frame_id != global_frame_id_) {
++      if (course_odom_ || msg->header.frame_id != global_frame_id_) {
+         RCLCPP_WARN(get_logger(), "This initial_pose is not in the global frame");
+         return;
+       }
+@@ -175,9 +247,25 @@ void ScanMatcherComponent::initializePubSub()
+       pose_pub_->publish(corrent_pose_stamped_);
+     };
+ 
++  lio_sub_ = create_subscription<nav_msgs::msg::Odometry>(
++    "/Odometry", rclcpp::SensorDataQoS().keep_last(20), [this](nav_msgs::msg::Odometry::ConstSharedPtr msg) {
++      if (msg->header.frame_id != "camera_init" || msg->child_frame_id != "body") return;
++      const auto stamp = rclcpp::Time(msg->header.stamp).nanoseconds();
++      const auto& q = msg->pose.pose.orientation;
++      const auto& p = msg->pose.pose.position;
++      if (!std::isfinite(p.x+p.y+p.z) || std::abs(q.x*q.x+q.y*q.y+q.z*q.z+q.w*q.w-1.) > 1e-3 ||
++          !std::isfinite(q.x+q.y+q.z+q.w)) return;
++      if (!lio_history_.empty() && stamp <= lio_history_.back().stamp) return;
++      Eigen::Isometry3d world_body;
++      tf2::fromMsg(msg->pose.pose, world_body);
++      lio_history_.push_back({stamp,wallNs(),world_body});
++      if (lio_history_.size()>32) lio_history_.pop_front();
++    });
++
+   auto cloud_callback =
+     [this](const typename sensor_msgs::msg::PointCloud2::SharedPtr msg) -> void
+     {
++      if (course_odom_ && rclcpp::Time(msg->header.stamp).nanoseconds() < course_seed_stamp_) return;
+       if (initial_pose_received_) {
+         sensor_msgs::msg::PointCloud2 transformed_msg;
+         try {
+@@ -186,6 +274,8 @@ void ScanMatcherComponent::initializePubSub()
+             std::chrono::nanoseconds(msg->header.stamp.nanosec));
+           const geometry_msgs::msg::TransformStamped transform = tfbuffer_.lookupTransform(
+             robot_frame_id_, msg->header.frame_id, time_point);
++          body_base_ = body_lidar_ * tf2::transformToEigen(transform).inverse();
++          scan_end_ = lastPoint(*msg);
+           tf2::doTransform(*msg, transformed_msg, transform); // TODO:slow now(https://github.com/ros/geometry2/pull/432)
+         } catch (tf2::TransformException & e) {
+           RCLCPP_ERROR(this->get_logger(), "%s", e.what());
+@@ -215,14 +305,17 @@ void ScanMatcherComponent::initializePubSub()
+         if (!initial_cloud_received_) {
+           RCLCPP_INFO(get_logger(), "loading map");
+           pcl::PointCloud<pcl::PointXYZI>::Ptr cloud_ptr(new pcl::PointCloud<pcl::PointXYZI>());
+-          pcl::io::loadPCDFile(map_path_, *cloud_ptr);
++          if (pcl::io::loadPCDFile(map_path_, *cloud_ptr) < 0 || cloud_ptr->empty()) {
++            throw std::runtime_error("Could not load NDT map: " + map_path_);
++          }
+ 
+           initial_cloud_received_ = true;
+ 
+           Eigen::Matrix4f sim_trans = getTransformation(corrent_pose_stamped_.pose);
+           pcl::PointCloud<pcl::PointXYZI>::Ptr transformed_cloud_ptr(
+             new pcl::PointCloud<pcl::PointXYZI>());
+-          pcl::transformPointCloud(*cloud_ptr, *transformed_cloud_ptr, sim_trans);
++          if (course_odom_) transformed_cloud_ptr = cloud_ptr;
++          else pcl::transformPointCloud(*cloud_ptr, *transformed_cloud_ptr, sim_trans);
+           registration_->setInputTarget(transformed_cloud_ptr);
+ 
+           // map
+@@ -319,10 +412,40 @@ void ScanMatcherComponent::receiveCloud(
+   voxel_grid.setLeafSize(vg_size_for_input_, vg_size_for_input_, vg_size_for_input_);
+   voxel_grid.setInputCloud(cloud_ptr);
+   voxel_grid.filter(*filtered_cloud_ptr);
++  if (course_odom_ && filtered_cloud_ptr->size() < 6) return;
+   registration_->setInputSource(filtered_cloud_ptr);
+ 
+   Eigen::Matrix4f sim_trans = getTransformation(corrent_pose_stamped_.pose);
+ 
++  const auto previous_pose = sim_trans;
++  const int64_t previous_end = last_aligned_end_;
++  const int64_t decision_time = wallNs();
++  int64_t older = 0, newer = 0, newer_received = 0;
++  bool applied = false;
++  // At most the preceding scan's FAST-LIO update may seed this alignment.
++  // The midpoint separates adjacent scan ends despite the small boundary overlap.
++  const int64_t cutoff = stamp.nanoseconds() + (scan_end_ - stamp.nanoseconds())/2;
++  auto next = std::upper_bound(lio_history_.begin(), lio_history_.end(), cutoff,
++    [](int64_t t, const TimedPose& sample){ return t < sample.stamp; });
++  if (std::distance(lio_history_.begin(),next)>=2 && scan_end_>previous_end && previous_end>0) {
++    const auto& b=*std::prev(next);
++    const auto& a=*std::prev(next,2);
++    older=a.stamp; newer=b.stamp; newer_received=b.received;
++    const double interval=(b.stamp-a.stamp)*1e-9;
++    const double horizon=(scan_end_-previous_end)*1e-9;
++    if (use_lio_seed_ && interval>0 && interval<=2.5*scan_period_ &&
++        horizon<=2.5*scan_period_ && scan_end_-b.stamp<=2.5e9*scan_period_) {
++      const Eigen::Isometry3d delta = body_base_.inverse() * a.world_body.inverse() * b.world_body * body_base_;
++      const double ratio = horizon/interval;
++      const Eigen::AngleAxisd turn(delta.linear());
++      Eigen::Isometry3d increment=Eigen::Isometry3d::Identity();
++      increment.translation()=ratio*delta.translation();
++      increment.linear()=Eigen::AngleAxisd(ratio*turn.angle(),turn.axis()).toRotationMatrix();
++      sim_trans = (previous_pose * increment.matrix().cast<float>()).eval();
++      applied = true;
++    }
++  }
++
+   if (use_odom_) {
+     geometry_msgs::msg::TransformStamped odom_trans;
+     try {
+@@ -343,13 +466,61 @@ void ScanMatcherComponent::receiveCloud(
+   pcl::PointCloud<pcl::PointXYZI>::Ptr output_cloud(new pcl::PointCloud<pcl::PointXYZI>);
+   rclcpp::Clock system_clock;
+   rclcpp::Time time_align_start = system_clock.now();
++#if defined(NDT_OMP_CUDA_AVAILABLE) && NDT_OMP_CUDA_AVAILABLE
++  // Only the fixed-course NDT path uses this registration type.
++  auto *ndt = course_odom_ ? static_cast<pclomp::NormalDistributionsTransform<
++      pcl::PointXYZI, pcl::PointXYZI> *>(registration_.get()) : nullptr;
++  const auto evaluations_before = ndt ? ndt->getCudaEvaluations() : 0;
++#endif
+   registration_->align(*output_cloud, sim_trans);
++#if defined(NDT_OMP_CUDA_AVAILABLE) && NDT_OMP_CUDA_AVAILABLE
++  // ndt_omp also marks an iteration-limit exit as converged. Recheck it from
++  // the original scan and seed before publishing the fixed-map observation.
++  if (ndt && ndt->getCudaEvaluations() > evaluations_before &&
++      ndt->getFinalNumIteration() > ndt->getMaximumIterations()) {
++    RCLCPP_WARN(get_logger(), "NDT CUDA reached its iteration limit; retrying this scan on CPU");
++    ndt->setUseCuda(false);
++    ndt->align(*output_cloud, sim_trans);
++    ndt->setUseCuda(true);
++  }
++#endif
+   rclcpp::Time time_align_end = system_clock.now();
+ 
+   Eigen::Matrix4f final_transformation = registration_->getFinalTransformation();
+ 
++  if (course_odom_) {
++    if (!registration_->hasConverged() || !final_transformation.allFinite()) return;
++    const auto * ndt = static_cast<pclomp::NormalDistributionsTransform<pcl::PointXYZI, pcl::PointXYZI>*>(registration_.get());
++#if defined(NDT_OMP_CUDA_AVAILABLE) && NDT_OMP_CUDA_AVAILABLE
++    if (ndt->getCudaEvaluations() > 0) {
++      RCLCPP_INFO_ONCE(get_logger(), "NDT CUDA derivative evaluations completed: %llu",
++                       static_cast<unsigned long long>(ndt->getCudaEvaluations()));
++    }
++#endif
++    const double probability = ndt->getTransformationProbability();
++    if (!std::isfinite(probability) || probability <= 0.) return;
++  }
+   publishMapAndPose(cloud_ptr, final_transformation, stamp);
++  if (course_odom_) {
++    nav_msgs::msg::Odometry odom;
++    odom.header = corrent_pose_stamped_.header;
++    odom.header.frame_id = global_frame_id_;
++    odom.child_frame_id = robot_frame_id_;
++    odom.pose.pose = corrent_pose_stamped_.pose;
++    course_odom_->publish(odom);
++  }
+ 
++  last_aligned_end_ = scan_end_;
++  if (metrics_.is_open()) {
++    const Eigen::Matrix4f motion=previous_pose.inverse()*sim_trans;
++    const Eigen::Matrix4f correction=sim_trans.inverse()*final_transformation;
++    const auto* ndt=static_cast<pclomp::NormalDistributionsTransform<pcl::PointXYZI,pcl::PointXYZI>*>(registration_.get());
++    metrics_ << stamp.nanoseconds() << ',' << scan_end_ << ',' << previous_end << ',' << older << ','
++             << newer << ',' << newer_received << ',' << decision_time << ',' << applied << ','
++             << motion.block<3,1>(0,3).norm() << ',' << Eigen::AngleAxisf(motion.block<3,3>(0,0)).angle()*180/M_PI << ','
++             << correction.block<3,1>(0,3).norm() << ',' << Eigen::AngleAxisf(correction.block<3,3>(0,0)).angle()*180/M_PI << ','
++             << ndt->getFinalNumIteration() << ',' << (time_align_end-time_align_start).nanoseconds()*1e-6 << '\n';
++  }
+   if (!debug_flag_) {return;}
+ 
+   tf2::Quaternion quat_tf;

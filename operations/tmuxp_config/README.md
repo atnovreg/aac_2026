@@ -47,7 +47,7 @@ ROS_DOMAIN_ID=43 rviz2 -d navigation/localization3d/initial_pose.rviz
 
 1. 차량을 세우고 RViz에 실내 지도가 뜰 때까지 기다린다.
 2. **2D Pose Estimate**를 누른다. 지도에서 차의 중심이 있는 곳을 클릭하고, 앞머리가 향하는 방향으로 드래그한다. 이 설정은 `indoor_map` 좌표로 `/initialpose`를 보낸다.
-3. `Localization` 창에 `Initial pose confirmed by 3D ICP`가 뜨고 RViz에 차의 화살표가 표시되는지 확인한다. 정합이 안 되면 위치와 방향을 다시 찍는다.
+3. 실차 NDT 구성에서는 `/ndt/map_odom`과 `/localization/fused_odom`이 나오고 RViz에 차의 화살표가 표시되는지 확인한다. FAST-LIO/ICP 구성에서는 `Localization` 창에 `Initial pose confirmed by 3D ICP`가 뜬다. 정합이 안 되면 위치와 방향을 다시 찍는다.
 
 ### 오도메트리 궤적 3개 비교
 
@@ -64,7 +64,7 @@ bash start.sh autonomy
 
 ## 실내 단독 주행
 
-실내 프로필은 자율 목표 속도를 2.2m/s, VESC 출력 명령을 ±8,300 ERPM으로 제한한다. 속도·조향 환산은 2026-11-19 두 바퀴 주행의 VESC 기록과 FAST-LIO 상태를 비교한 추정값이다. 이 값은 차를 띄운 상태에서 바퀴 방향과 정지 동작을 별도로 확인할 때 사용한다.
+실차 프로필의 자율 속도 요청 상한은 VESC ROS 드라이버 설정과 휠 환산값으로 산출한다. 현재 `manual.car.yaml`의 ±10,000 eRPM과 3,793 eRPM/(m/s)를 사용해 약 2.64 m/s가 된다. 수동 출력도 같은 ±10,000 eRPM을 사용한다. 수동 조향 명령 범위는 ±0.34 rad이며 서보 출력 범위는 0.20~0.80이다. 자율 MPCC는 ±0.30 rad 조향 명령을 사용한다. 속도·조향 환산은 2026-11-19 두 바퀴 주행의 VESC 기록과 FAST-LIO 상태를 비교한 추정값이다.
 
 ```bash
 export AAC_INITIAL_BASE_POSE=rviz
@@ -75,7 +75,7 @@ bash start.sh autonomy
 
 이 구성은 `/drive/preview`에만 구동 명령을 낸다. 실제 VESC에 연결하려면 정지·방향·워치독을 확인할 수 있는 실차 환경에서 `AAC_AUTONOMY_HARDWARE=1`을 명시한다. preview는 격리된 ROS 세션의 VESC 피드백 또는 재생 데이터로 명령을 확인한다.
 
-PS5에서 모든 버튼을 놓고 ○로 준비한다. 젯슨의 실차 프로필에서 R1을 누른 채 왼쪽 스틱을 위로 밀면 전진하고 아래로 당기면 후진한다. 오른쪽 스틱을 좌우로 움직여 조향한다. RViz에서 찍은 초기 자세가 3D ICP로 확인되고 MPCC가 유효한 결과를 내면 R1을 놓고 L1을 새로 누른 채 유지해 자율 출력을 선택한다. R1을 누르면 수동이 우선이고, L1을 놓거나 ×를 누르면 정지 명령을 보낸다. MPCC 요청이 만료되거나 유효하지 않으면 정지하며 L1을 놓았다가 다시 눌러야 한다. 조이스틱이나 VESC 피드백이 끊겼거나 ×를 눌렀다면 ○부터 다시 시작한다.
+PS5에서 모든 버튼을 놓고 ○로 준비한다. 젯슨의 실차 프로필에서 R1을 누른 채 왼쪽 스틱을 위로 밀면 전진하고 아래로 당기면 후진한다. 오른쪽 스틱을 좌우로 움직여 조향한다. RViz에서 초기 자세를 찍고 지도 위치와 MPCC 요청이 유효해지면 R1을 놓고 L1을 새로 누른 채 유지해 자율 출력을 선택한다. R1을 누르면 수동이 우선이고, L1을 놓거나 ×를 누르면 정지 명령을 보낸다. MPCC 요청이 만료되거나 유효하지 않으면 정지하며 L1을 놓았다가 다시 눌러야 한다. 조이스틱이나 VESC 피드백이 끊겼거나 ×를 눌렀다면 ○부터 다시 시작한다.
 
 오도메트리 융합을 켠 상태에서 MPCC 명령이 사용한 지도 보정만 250 ms를 넘기면 일시 정지한다. L1과 VESC 피드백이 계속 유효하고 새 지도 보정을 사용한 유효한 MPCC 명령이 들어오면 자동 출력을 재개한다.
 
@@ -96,17 +96,22 @@ ROS에서 보내는 정지는 VESC 속도 0 명령이다. 선택기 또는 USB �
 
 ## 젯슨 부팅 시 실내 주행 준비
 
-`aac-indoor.service`는 배포된 `~/f1tenth_ws/live_indoor/indoor-drive/launch.sh drive -d`를 실행한다. 사용자 계정의 linger가 켜져 있으면 로그인 전에도 시작한다. 라이다 호스트 주소와 VESC USB가 준비되면 `AAC_2026`에 차량·라이다·위치추정·MPCC 네 창이 열린다. 자동 녹화는 꺼져 있다. 구동 선택기의 초기 상태는 `stop`이며 PS5 조작 순서는 위와 같다.
+`aac-indoor.service`는 라이다 호스트 주소가 준비되면 배포된 `~/f1tenth_ws/live_indoor/indoor-drive/launch.sh drive -d`를 실행한다. 기본 실차 경로는 CUDA NDT, 휠·IMU 융합, C 배치 MPCC다. `AAC_2026`에는 라이다·위치추정·MPCC와 Vehicle 로그 창이 열린다. 자동 녹화는 꺼져 있다.
+
+`aac-vehicle.service`는 라이다 주소와 별개로 DualSense와 VESC를 관리한다. 117번의 최신 피드백이 들어오면 서비스가 준비 상태가 된다. USB가 끊기거나 VESC 응답이 사라지면 재시도하고, 복구할 때 구동 선택기를 `stop`에서 시작한다. 사용자 계정의 linger가 켜져 있으면 두 서비스가 로그인 전에도 시작한다.
 
 젯슨의 저장소 루트에서 설치한다. USB를 공유하는 기존 수동 서비스는 정지 상태에서 부팅 등록을 해제한다.
 
 ```bash
 install -Dm644 operations/tmuxp_config/aac-indoor.service ~/.config/systemd/user/aac-indoor.service
+install -Dm644 operations/tmuxp_config/aac-vehicle.service ~/.config/systemd/user/aac-vehicle.service
 systemctl --user daemon-reload
 systemctl --user disable f1tenth-manual.service
-systemctl --user enable aac-indoor.service
+systemctl --user enable aac-indoor.service aac-vehicle.service
 loginctl show-user "$USER" -p Linger
 ```
+
+Vehicle은 `~/f1tenth_ws/src/aac_2026/system/f1tenth_manual/config/manual.car.yaml`의 실차 설정과 빌드한 수동 오버레이를 사용한다. 현재 설치된 CAN 오버레이 경로는 `~/f1tenth_ws/live_indoor/vesc-can.RsD4LB/install/local_setup.bash`다. 다른 경로에 빌드한 경우 `aac-vehicle.service`의 `AAC_VESC_CAN_SETUP`을 그 경로로 지정한다.
 
 부팅 후 화면은 `~/.local/bin/tmux attach -t AAC_2026`으로 연다. 실험이 끝나면 `systemctl --user stop aac-indoor.service`로 노드를 종료한다. 같은 부팅에서 다시 시작하려면 `systemctl --user start aac-indoor.service`를 사용한다. 부팅 기록은 `journalctl --user -u aac-indoor.service -b`에서 확인할 수 있다.
 

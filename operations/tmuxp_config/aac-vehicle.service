@@ -1,0 +1,32 @@
+[Unit]
+Description=Jetson Vehicle (DualSense and VESC)
+Conflicts=f1tenth-manual.service
+After=f1tenth-manual.service
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+NotifyAccess=all
+TimeoutStartSec=12
+WatchdogSec=6
+WatchdogSignal=SIGTERM
+TimeoutAbortSec=8
+RuntimeDirectory=aac-vehicle
+Environment=AAC_RUN_DIR=%t/aac-vehicle
+Environment=AAC_RUN_MODE=autonomy
+Environment=AAC_AUTONOMY_HARDWARE=1
+Environment=AAC_EXTERNAL_VEHICLE=0
+Environment=AAC_ODOM_FUSION=1
+Environment=AAC_MAP_LOCALIZER=ndt
+Environment=AAC_MAP_DIR=%h/f1tenth_ws/live_indoor/indoor-drive/map
+Environment=AAC_AUTONOMY_PROFILE=%h/f1tenth_ws/live_indoor/indoor-drive/system/f1tenth/config/agx/indoor_drive.yaml
+Environment=AAC_VESC_CAN_SETUP=%h/f1tenth_ws/live_indoor/vesc-can.RsD4LB/install/local_setup.bash
+ExecStart=/bin/bash %h/f1tenth_ws/live_indoor/indoor-drive/operations/tmuxp_config/jetson.sh vehicle
+Restart=always
+RestartSec=2
+KillMode=mixed
+KillSignal=SIGINT
+TimeoutStopSec=8
+
+[Install]
+WantedBy=default.target

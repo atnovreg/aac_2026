@@ -31,6 +31,14 @@ class SpeedSetpointTest(unittest.TestCase):
         self.assertEqual(speed_setpoint(prediction, .02, .03, 2.2, .2373), (0., 0.))
 
 
+class HardwareLimitedPredictionTest(unittest.TestCase):
+    def test_prediction_allows_speed_above_the_former_indoor_cap(self):
+        track = find_workspace(__file__) / "tracks/indoor_final_cleaned_mincurv_asymmetric/track.csv"
+        with TemporaryDirectory() as build:
+            solver = Shadow(track, build, speed_limit=2.6)
+            self.assertGreaterEqual(solver.upper[3], 2.6)
+
+
 class IndoorStandingStartTest(unittest.TestCase):
     @classmethod
     def setUpClass(cls):

@@ -1,7 +1,19 @@
 #define _POSIX_C_SOURCE 200809L
 /* Batch the acados stage API calls while retaining the generated solver. */
 #include <time.h>
+
+#define CONCAT_IMPL(prefix, suffix) prefix##suffix
+#define CONCAT(prefix, suffix) CONCAT_IMPL(prefix, suffix)
+
+#ifdef AAC_MPCC_SOFT
+#include "acados_solver_slash_mpcc_soft.h"
+#define SOLVER_SYMBOL(suffix) CONCAT(slash_mpcc_soft_, suffix)
+#define SOLVER_DIM(suffix) CONCAT(SLASH_MPCC_SOFT_, suffix)
+#else
 #include "acados_solver_slash_mpcc.h"
+#define SOLVER_SYMBOL(suffix) CONCAT(slash_mpcc_, suffix)
+#define SOLVER_DIM(suffix) CONCAT(SLASH_MPCC_, suffix)
+#endif
 
 static double elapsed(const struct timespec *start, const struct timespec *end)
 {
@@ -13,14 +25,14 @@ static double elapsed(const struct timespec *start, const struct timespec *end)
  * timings[0:3] are input, solve and output durations in seconds.
  */
 static int step_impl(
-    slash_mpcc_solver_capsule *capsule, int horizon,
+    SOLVER_SYMBOL(solver_capsule) *capsule, int horizon,
     const double *x_guess, const double *u_guess, const double *parameters,
     const double *lower_h, const double *upper_h,
     double *x_solution, double *u_solution, double *timings,
     int *solver_status, const double *first_lower_u,
     const double *first_upper_u)
 {
-    if (!capsule || horizon != SLASH_MPCC_N || !x_guess || !u_guess ||
+    if (!capsule || horizon != SOLVER_DIM(N) || !x_guess || !u_guess ||
         !parameters || !lower_h || !upper_h || !x_solution ||
         !u_solution || !timings || !solver_status)
         return -1;
@@ -30,9 +42,9 @@ static int step_impl(
     for (int i = 0; i <= horizon; ++i) {
         ocp_nlp_out_set(capsule->nlp_config, capsule->nlp_dims,
                         capsule->nlp_out, capsule->nlp_in, i,
-                        "x", (void *)(x_guess + SLASH_MPCC_NX * i));
-        if (slash_mpcc_acados_update_params(capsule, i,
-                (double *)(parameters + 4 * i), 4) != 0)
+                        "x", (void *)(x_guess + SOLVER_DIM(NX) * i));
+        if (SOLVER_SYMBOL(acados_update_params)(capsule, i,
+                (double *)(parameters + SOLVER_DIM(NP) * i), SOLVER_DIM(NP)) != 0)
             return 100 + i;
         if (i > 0) {
             if (ocp_nlp_constraints_model_set(capsule->nlp_config,
@@ -47,7 +59,7 @@ static int step_impl(
         if (i < horizon)
             ocp_nlp_out_set(capsule->nlp_config, capsule->nlp_dims,
                             capsule->nlp_out, capsule->nlp_in, i,
-                            "u", (void *)(u_guess + 3 * i));
+                            "u", (void *)(u_guess + SOLVER_DIM(NU) * i));
     }
     if (ocp_nlp_constraints_model_set(capsule->nlp_config, capsule->nlp_dims,
             capsule->nlp_in, capsule->nlp_out, 0, "lbx",
@@ -68,14 +80,14 @@ static int step_impl(
             return 501;
     }
     clock_gettime(CLOCK_MONOTONIC, &t1);
-    *solver_status = slash_mpcc_acados_solve(capsule);
+    *solver_status = SOLVER_SYMBOL(acados_solve)(capsule);
     clock_gettime(CLOCK_MONOTONIC, &t2);
     for (int i = 0; i <= horizon; ++i) {
         ocp_nlp_out_get(capsule->nlp_config, capsule->nlp_dims,
-                        capsule->nlp_out, i, "x", x_solution + SLASH_MPCC_NX * i);
+                        capsule->nlp_out, i, "x", x_solution + SOLVER_DIM(NX) * i);
         if (i < horizon)
             ocp_nlp_out_get(capsule->nlp_config, capsule->nlp_dims,
-                            capsule->nlp_out, i, "u", u_solution + 3 * i);
+                            capsule->nlp_out, i, "u", u_solution + SOLVER_DIM(NU) * i);
     }
     clock_gettime(CLOCK_MONOTONIC, &t3);
     timings[0] = elapsed(&t0, &t1);
@@ -85,7 +97,7 @@ static int step_impl(
 }
 
 int slash_mpcc_c_batch_step(
-    slash_mpcc_solver_capsule *capsule, int horizon,
+    SOLVER_SYMBOL(solver_capsule) *capsule, int horizon,
     const double *x_guess, const double *u_guess, const double *parameters,
     const double *lower_h, const double *upper_h,
     double *x_solution, double *u_solution, double *timings,
@@ -99,7 +111,7 @@ int slash_mpcc_c_batch_step(
 /* Keep all future stage limits at the prediction mesh interval, but use the
  * actual feedback interval for the command that is applied now. */
 int slash_mpcc_c_batch_step_timed(
-    slash_mpcc_solver_capsule *capsule, int horizon,
+    SOLVER_SYMBOL(solver_capsule) *capsule, int horizon,
     const double *x_guess, const double *u_guess, const double *parameters,
     const double *lower_h, const double *upper_h,
     const double *first_lower_u, const double *first_upper_u,

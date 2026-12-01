@@ -54,28 +54,10 @@ class SoftProfile:
                            -upper, -lower, band_upper, band_lower)
 
 
-class _ParameterAdapter:
-    def __init__(self,solver,owner,profile):
-        self._solver,self._owner,self._profile=solver,owner,profile
-
-    def set(self,stage,field,value):
-        if field=='p':
-            if len(value)!=4: raise ValueError('Expected legacy centre/normal parameters')
-            progress=self._owner.prediction[stage,6]
-            value=np.r_[value,self._profile.at(progress)]
-        return self._solver.set(stage,field,value)
-
-    def __getattr__(self,name):
-        return getattr(self._solver,name)
-
-
 class SoftController(original_controller.Controller):
     def __init__(self,track,config,build_dir, *, reverse=False):
-        if config.get('runtime_backend','python')!='python':
-            raise ValueError('This experiment uses Python stage API; old C-batch has four parameters')
         profile=SoftProfile.load(config['soft_profile'])
-        if reverse:
-            profile = profile.reversed()
+        self.profile = profile.reversed() if reverse else profile
         build=original_controller.build_ocp
         def modified_build(*args,**kwargs):
             ocp,scale=build(*args,**kwargs)
@@ -86,4 +68,7 @@ class SoftController(original_controller.Controller):
             super().__init__(track,config,build_dir)
         finally:
             original_controller.build_ocp=build
-        self.solver=_ParameterAdapter(self.solver,self,profile)
+
+    def stage_parameters(self, reference):
+        return np.column_stack((super().stage_parameters(reference),
+                                self.profile.at(self.prediction[:, 6])))

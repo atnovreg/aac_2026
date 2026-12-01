@@ -2,8 +2,6 @@
 # neutral on stands before enabling motor output.
 wheel_erpm_per_mps: -3793.0
 speed_pid_min_erpm: 900.0  # Controller 117 motor configuration backup, s_pid_min_erpm.
-auto_speed_mps: 2.2
-auto_erpm_limit: 8300.0
 auto_servo_gain: -0.998
 auto_servo_center: 0.4535
 controller_id: 117

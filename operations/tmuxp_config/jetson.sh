@@ -21,6 +21,11 @@ if [[ "$AAC_RUN_MODE" == autonomy && -n "$AAC_AUTONOMY_PROFILE" ]]; then
   builtin_autonomy=true
 fi
 
+external_vehicle=false
+if $builtin_autonomy && [[ "$AAC_AUTONOMY_HARDWARE" == 1 && "${AAC_EXTERNAL_VEHICLE:-0}" == 1 ]]; then
+  external_vehicle=true
+fi
+
 check_config() {
   local errors=0 path
   odometry_fusion=false
@@ -55,7 +60,9 @@ check_config() {
       echo "Missing VESC CAN driver setup: $AAC_VESC_CAN_SETUP" >&2
       errors=1
     fi
-    if ! drive_limits="$(cd "$AAC_REPO" && python3 - "$AAC_AUTONOMY_PROFILE" "$AAC_MANUAL_CONFIG" "$AAC_AUTONOMY_HARDWARE" <<'PY'
+    local check_serial="$AAC_AUTONOMY_HARDWARE"
+    if $external_vehicle; then check_serial=0; fi
+    if ! drive_limits="$(cd "$AAC_REPO" && python3 - "$AAC_AUTONOMY_PROFILE" "$AAC_MANUAL_CONFIG" "$check_serial" <<'PY'
 from pathlib import Path
 import os
 import sys
@@ -121,10 +128,12 @@ if [[ "$action" == check ]]; then
     command -v "$path" >/dev/null || { echo "Missing command: $path" >&2; exit 1; }
   done
   # Existing standalone sessions must be shut down by their own owner first.
-  if pgrep -u "$(id -u)" -af '[l]ivox_ros_driver2_node|[f]astlio_mapping|[v]esc_driver_node|[v]esc_driver_nod|[j]oy_control_node_exe|[p]ython.*-m navigation.localization3d.ros_localizer|[p]ython.*-m control.acados_mpcc.ros_shadow|[p]ython.*-m system.f1tenth.ros_drive_selector'; then
+  while read -r pid process; do
+    if $external_vehicle && grep -qs '/aac-vehicle[.]service$' "/proc/$pid/cgroup"; then continue; fi
+    echo "$pid $process"
     echo 'Existing vehicle/sensor/localization processes found. Reuse or stop their original session before starting AAC_2026.' >&2
     exit 1
-  fi
+  done < <(pgrep -u "$(id -u)" -af '[l]ivox_ros_driver2_node|[f]astlio_mapping|[v]esc_driver_node|[j]oy_control_node_exe|[p]ython.*-m navigation.localization3d.ros_localizer|[p]ython.*-m control.acados_mpcc.ros_shadow|[p]ython.*-m system.f1tenth.ros_drive_selector')
   echo "Configuration checked: $AAC_RUN_MODE. Sensor readiness and vehicle operation are not verified."
   exit
 fi
@@ -188,6 +197,10 @@ case "$action" in
       -p use_sim_time:=false -p "track_csv:=$AAC_TRACK_CSV" "${drive_args[@]}"
     ;;
   vehicle)
+    if $external_vehicle; then
+      systemctl --user start --no-block aac-vehicle.service
+      exec journalctl -f -n 15 -o cat _SYSTEMD_USER_UNIT=aac-vehicle.service
+    fi
     if $builtin_autonomy; then
       hardware=false
       vesc_can_forward=false

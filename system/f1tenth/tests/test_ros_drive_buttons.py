@@ -2,11 +2,29 @@ import tempfile
 import unittest
 from importlib.util import find_spec
 from pathlib import Path
-from unittest.mock import patch
+from unittest.mock import Mock, call, patch
 
 import yaml
 
+from system.f1tenth import ros_drive_selector
+from system.f1tenth.drive_selector import DriveSelector, OperatorInput
 from system.f1tenth.ros_drive_selector import load_config
+
+
+class VescFeedbackNotifierTest(unittest.TestCase):
+    def test_ready_is_followed_by_rate_limited_heartbeats(self):
+        sock = Mock()
+        refresh = ros_drive_selector.vesc_feedback_notifier(sock, '@vehicle-notify')
+        with patch.object(ros_drive_selector, 'time') as clock:
+            clock.monotonic.side_effect = (100., 100.5, 101.)
+            refresh()
+            refresh()
+            refresh()
+
+        self.assertEqual(sock.sendto.call_args_list, [
+            call(b'READY=1\nWATCHDOG=1', '\0vehicle-notify'),
+            call(b'WATCHDOG=1', '\0vehicle-notify'),
+        ])
 
 
 class DriveButtonsTest(unittest.TestCase):
@@ -29,6 +47,24 @@ class DriveButtonsTest(unittest.TestCase):
         _, buttons = load_config(self.shipped, self.manual)
         self.assertEqual(buttons, [2, 1, 5, 4])
 
+    def test_indoor_manual_uses_driver_speed_and_clamps_both_servo_endpoints(self):
+        car = self.shipped.parents[3] / 'f1tenth_manual/config/manual.car.yaml'
+        limits, _ = load_config(self.shipped, car)
+        manual = yaml.safe_load(car.read_text())['/manual_control']['ros__parameters']
+        self.assertEqual(limits.manual_output_erpm_limit, 10000.)
+        self.assertEqual(DriveSelector.MAX_AUTO_STEER_RAD, .30)
+        selector = DriveSelector(limits)
+        selector.operator(OperatorInput(), 1.)
+        selector.operator(OperatorInput(arm=True), 1.01)
+        selector.operator(OperatorInput(manual=True), 1.02)
+        selector.feedback(0., limits.controller_id, 0, 1.02)
+        for sign, servo in ((-1, .2), (1, .8)):
+            selector.manual(manual['maximum_speed'], sign * manual['maximum_steering_angle'], 1.03)
+            output = selector.output(1.04)
+            self.assertEqual(output.mode, 'manual')
+            self.assertAlmostEqual(output.erpm, -10000.)
+            self.assertAlmostEqual(output.servo, servo)
+
     def test_auto_cannot_reuse_the_manual_button(self):
         profile = yaml.safe_load(self.shipped.read_text())
         profile['auto_button'] = 5
@@ -36,6 +72,36 @@ class DriveButtonsTest(unittest.TestCase):
         path.write_text(yaml.safe_dump(profile))
         with self.assertRaisesRegex(ValueError, 'distinct'):
             load_config(path, self.manual)
+
+    @unittest.skipUnless(find_spec('vesc_msgs') and find_spec('rclpy'), 'requires ROS and VESC messages')
+    def test_watchdog_requires_fresh_feedback_from_the_configured_controller(self):
+        from vesc_msgs.msg import VescStateStamped
+
+        refresh = Mock()
+
+        def exercise(node):
+            wheel = next(sub.callback for sub in node.subscriptions if sub.topic_name == '/vesc/sensors/core')
+            telemetry = VescStateStamped()
+            telemetry.header.stamp = node.get_clock().now().to_msg()
+            telemetry.state.controller_id = 0
+            wheel(telemetry)
+            refresh.assert_not_called()
+
+            telemetry.header.stamp.sec -= 1
+            telemetry.state.controller_id = 117
+            wheel(telemetry)
+            refresh.assert_not_called()
+
+            telemetry.header.stamp = node.get_clock().now().to_msg()
+            wheel(telemetry)
+            refresh.assert_called_once_with()
+
+        args = ['selector', '--ros-args', '-p', 'hardware:=true',
+                '-p', f'manual_config:={self.manual}', '-p', f'calibration_file:={self.shipped}']
+        with patch.dict('os.environ', {'NOTIFY_SOCKET': '@vehicle-notify'}), patch('sys.argv', args), \
+                patch('rclpy.spin', exercise), patch('rclpy.publisher.Publisher.publish'), \
+                patch.object(ros_drive_selector, 'vesc_feedback_notifier', return_value=refresh):
+            ros_drive_selector.main()
 
     @unittest.skipUnless(find_spec('vesc_msgs') and find_spec('rclpy'), 'requires ROS and VESC messages')
     def test_fused_drive_requires_selected_source_and_fresh_map(self):

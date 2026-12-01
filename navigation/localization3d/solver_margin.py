@@ -18,6 +18,8 @@ class _GuardedSolver:
 
 class GuardedSoftController(SoftController):
     def __init__(self,track,config,build_dir):
+        if config.get('runtime_backend', 'python') != 'python':
+            raise ValueError('The solver-only geometry guard requires the Python stage API')
         margin=float(config['solver_geometry_margin_m'])
         if not np.isfinite(margin) or margin<=0 or margin>=min(track.width_left.min(),track.width_right.min()):
             raise ValueError('Solver-only guard must fit every side of the runtime corridor')

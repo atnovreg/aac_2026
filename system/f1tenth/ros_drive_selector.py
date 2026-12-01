@@ -1,5 +1,8 @@
 """Connect PS5, MPCC, and VESC with a single owner of final commands."""
+from math import isfinite
+import os
 from pathlib import Path
+import socket
 import time
 
 import yaml
@@ -9,6 +12,27 @@ from .drive_selector import DriveSelector, HardwareLimits, OperatorInput
 
 DRIVE_PERIOD_S = .02
 MAP_REFERENCE_WAIT_S = 2 * DRIVE_PERIOD_S
+
+
+def vesc_feedback_notifier(sock, address):
+    if address.startswith('@'):
+        address = '\0' + address[1:]
+    next_send = 0.
+    ready = False
+
+    def refresh():
+        nonlocal next_send, ready
+        now = time.monotonic()
+        if now < next_send:
+            return
+        next_send = now + 1.
+        try:
+            sock.sendto(b'WATCHDOG=1' if ready else b'READY=1\nWATCHDOG=1', address)
+        except OSError:
+            return
+        ready = True
+
+    return refresh
 
 
 def load_config(calibration_path, manual_path):
@@ -43,12 +67,17 @@ def main():
 
     rclpy.init()
     node = rclpy.create_node('aac_drive_selector')
+    notify_socket = None
     try:
         limits, buttons = load_config(
             node.declare_parameter('calibration_file', '').value,
             node.declare_parameter('manual_config', '').value,
         )
         hardware = node.declare_parameter('hardware', False).value
+        notify_feedback = None
+        if hardware and (address := os.environ.get('NOTIFY_SOCKET')):
+            notify_socket = socket.socket(socket.AF_UNIX, socket.SOCK_DGRAM | socket.SOCK_NONBLOCK)
+            notify_feedback = vesc_feedback_notifier(notify_socket, address)
         topics = '/vesc/commands' if hardware else '/drive/preview'
         motor = node.create_publisher(Float64, f'{topics}/motor/speed', 1)
         servo = node.create_publisher(Float64, f'{topics}/servo/position', 1)
@@ -86,6 +115,8 @@ def main():
             if stamp is not None:
                 state = msg.state
                 selector.feedback(state.speed, state.controller_id, state.fault_code, stamp)
+                if notify_feedback is not None and state.controller_id == limits.controller_id and isfinite(state.speed):
+                    notify_feedback()
 
         def command(msg, receiver):
             stamp = source_time(msg.header, selector.COMMAND_TIMEOUT)
@@ -175,6 +206,8 @@ def main():
     except (KeyboardInterrupt, ExternalShutdownException):
         pass
     finally:
+        if notify_socket is not None:
+            notify_socket.close()
         node.destroy_node()
         rclpy.try_shutdown()
 

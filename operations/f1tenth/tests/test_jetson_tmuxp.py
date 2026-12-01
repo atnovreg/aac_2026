@@ -56,7 +56,7 @@ class JetsonTmuxpTests(unittest.TestCase):
                         ' if sys.argv[1]=="has-session": sys.exit(int(os.environ.get("NO_SESSION","1")))\n'
                         ' if sys.argv[1]=="list-panes":\n'
                         '  print("%1 0" if "pane_id" in sys.argv[-1] else os.environ.get("PANE_DEAD","1"))\n')
-        for name in ['tmux', 'tmuxp', 'ros2', 'pkill']:
+        for name in ['tmux', 'tmuxp', 'ros2', 'pkill', 'systemctl', 'journalctl']:
             self.make_program(self.bin/name)
         self.make_program(self.live/'acados-venv/bin/python')
         (self.bin/'pgrep').write_text('#!/bin/sh\nexit 1\n')
@@ -127,7 +127,7 @@ class JetsonTmuxpTests(unittest.TestCase):
         self.assertFalse((self.live/'runs').exists())
 
     def test_existing_driver_prevents_duplicate_start(self):
-        (self.bin/'pgrep').write_text('#!/bin/sh\nexit 0\n')
+        (self.bin/'pgrep').write_text('#!/bin/sh\nprintf "%s\\n" "123 vesc_driver_node"\n')
         result = self.run_script(AAC/'start.sh', 'prepare', '-d')
         self.assertNotEqual(result.returncode, 0)
         self.assertIn('Existing vehicle/sensor/localization', result.stderr)
@@ -187,7 +187,7 @@ class JetsonTmuxpTests(unittest.TestCase):
             self.assertEqual(result.returncode, 0, result.stderr)
         vehicle, controller = self.read_calls()
         self.assertIn('hardware:=false', vehicle['args'])
-        self.assertIn('drive_speed_limit:=2.2', controller['args'])
+        self.assertIn(f'drive_speed_limit:={10000 / 3793}', controller['args'])
         self.assertIn(f'drive_min_start_speed:={900 / 3793}', controller['args'])
         self.assertIn('auto_direction:=true', controller['args'])
         self.assertFalse(any(arg.startswith('log_csv:=') for arg in controller['args']))
@@ -218,6 +218,21 @@ class JetsonTmuxpTests(unittest.TestCase):
         self.assertEqual(result.returncode, 0, result.stderr)
         for topic in ('/localization/fastlio_odom', '/localization/vehicle_odom', '/localization/fused_odom'):
             self.assertIn(topic, self.read_calls()[-1]['args'])
+
+    def test_managed_vehicle_pane_waits_for_the_service_without_opening_usb(self):
+        env = self.indoor_autonomy_env()
+        env.update(AAC_AUTONOMY_HARDWARE='1', AAC_EXTERNAL_VEHICLE='1')
+        manual = self.root/'src/aac_2026/system/f1tenth_manual/config/manual.car.yaml'
+        manual.write_text(manual.read_text().replace('/dev/null', str(self.root/'missing-serial')))
+        result = self.run_script(RUNNER, 'vehicle', **env)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual([(c['name'], c['args']) for c in self.read_calls()], [
+            ('systemctl', ['--user', 'start', '--no-block', 'aac-vehicle.service']),
+            ('journalctl', ['-f', '-n', '15', '-o', 'cat', '_SYSTEMD_USER_UNIT=aac-vehicle.service']),
+        ])
+        result = self.run_script(RUNNER, 'vehicle', **dict(env, AAC_EXTERNAL_VEHICLE='0'))
+        self.assertNotEqual(result.returncode, 0)
+        self.assertIn('Cannot access VESC serial port', result.stderr)
 
     def test_ndt_uses_the_same_map_source_as_the_vehicle(self):
         env = self.indoor_autonomy_env()

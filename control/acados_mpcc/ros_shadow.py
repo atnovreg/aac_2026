@@ -72,7 +72,8 @@ class OutsideCorridor(ValueError):
 class Shadow:
     """Previous input is internal shadow history, initially zero at each restart."""
 
-    def __init__(self, track_csv, build_dir, speed_limit=0., *, direction=1):
+    def __init__(self, track_csv, build_dir, speed_limit=0., *, direction=1,
+                 runtime_backend="c_batch"):
         track_csv = Path(track_csv)
         if direction not in (1, -1):
             raise ValueError("Track direction must be 1 or -1")
@@ -86,9 +87,9 @@ class Shadow:
         config["weights"].update(updates.pop("weights", {}))
         config.update(updates)
         config.update(model_parameters=load_parameters(), standing_start=True, vehicle_width=0., safety_scaling=1.,
-                      soft_profile=str(track_csv.with_name("soft_profile.npz")), runtime_backend="python")
+                      soft_profile=str(track_csv.with_name("soft_profile.npz")), runtime_backend=runtime_backend)
         if speed_limit:
-            config["speed_max"] = min(2.3, speed_limit + .1)
+            config["speed_max"] = min(config.get("speed_max", 4.), speed_limit + .1)
             config["model_parameters"]["steering_limit"] = min(
                 config["model_parameters"]["steering_limit"], DriveSelector.MAX_AUTO_STEER_RAD)
         self.track = Track.from_csv(track_csv)
@@ -256,12 +257,13 @@ def main():
         speed_limit = node.declare_parameter("drive_speed_limit", 0.).value
         min_start_speed = node.declare_parameter("drive_min_start_speed", 0.).value
         auto_direction = node.declare_parameter("auto_direction", False).value
+        runtime_backend = node.declare_parameter("runtime_backend", "c_batch").value
         if not 0. <= min_start_speed <= speed_limit:
             raise ValueError("drive_min_start_speed must be between 0 and drive_speed_limit")
         publisher = None
         if speed_limit != 0.:
-            if not math.isfinite(speed_limit) or not 0. < speed_limit <= 2.3:
-                raise ValueError("drive_speed_limit must be in (0, 2.3] m/s")
+            if not math.isfinite(speed_limit) or speed_limit < 0.:
+                raise ValueError("drive_speed_limit must be finite and nonnegative")
             from ackermann_msgs.msg import AckermannDriveStamped
             publisher = node.create_publisher(AckermannDriveStamped, "/mpcc/drive_request", 1)
 
@@ -277,7 +279,7 @@ def main():
         with ExitStack() as resources:
             results = ShadowCsv(resources.enter_context(open(log_path, "x", newline="", buffering=1))) if log_path else None
             directory = Path(resources.enter_context(TemporaryDirectory(prefix="aac-mpcc-shadow-")))
-            fixed_solver = Shadow(path, directory / "original", speed_limit)
+            fixed_solver = Shadow(path, directory / "original", speed_limit, runtime_backend=runtime_backend)
             solvers = {1: fixed_solver}
             start = None
             mode, mode_received = "", -math.inf
@@ -287,7 +289,8 @@ def main():
             if auto_direction:
                 if publisher is None:
                     raise ValueError("Automatic track direction requires a drive speed limit")
-                solvers[-1] = Shadow(path, directory / "opposite", speed_limit, direction=-1)
+                solvers[-1] = Shadow(path, directory / "opposite", speed_limit, direction=-1,
+                                     runtime_backend=runtime_backend)
                 worker = resources.enter_context(ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn")))
                 vehicle = fixed_solver.controller.config["model_parameters"]
                 start = IndoorStart(fixed_solver.track, worker, vehicle["wheelbase"], vehicle["steering_limit"],

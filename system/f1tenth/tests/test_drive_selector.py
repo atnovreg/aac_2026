@@ -140,6 +140,20 @@ class DriveSelectorTest(unittest.TestCase):
             with self.subTest(value=value), self.assertRaises(ValueError):
                 HardwareLimits(dict(hardware_config(), auto_command_hold_s=value))
 
+    def test_profile_without_separate_auto_cap_uses_driver_limit(self):
+        config = hardware_config()
+        del config['auto_speed_mps']
+        del config['auto_erpm_limit']
+        config['manual_output_erpm_limit'] = 8300.
+        self.gate = DriveSelector(HardwareLimits(config))
+        self.arm()
+        self.feed(1.15, OperatorInput(auto=True), speed=2.5)
+        self.assertEqual(self.gate.output(1.15).erpm, -9500.)
+        self.gate.feedback(-10001., 117, 0, 1.16)
+        self.assertEqual(self.gate.output(1.16).mode, 'stop')
+        self.feed(1.20, OperatorInput(manual=True), manual=(3., .1))
+        self.assertEqual(self.gate.output(1.20).erpm, -8300.)
+
     def test_motor_caps_faults_and_operator_stop(self):
         self.arm()
         self.feed(1.15, OperatorInput(auto=True), speed=3.)

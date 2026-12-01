@@ -12,13 +12,17 @@ _DOUBLE_PTR = ctypes.POINTER(ctypes.c_double)
 
 class CBatch:
     def __init__(self, solver):
-        if solver.ocp.name != 'slash_mpcc':
-            raise ValueError('C batch backend supports the generated Slash solver only')
+        name = solver.ocp.name
+        if name not in ('slash_mpcc', 'slash_mpcc_soft'):
+            raise ValueError('C batch backend supports the generated Slash solvers only')
+        model = solver.ocp.model
+        self.nx, self.nu, self.np = (int(vector.numel()) for vector in (model.x, model.u, model.p))
         generated = Path(solver.ocp.code_gen_options.code_export_directory).resolve()
         acados = Path(os.environ['ACADOS_SOURCE_DIR']).resolve()
-        output = generated / 'libslash_mpcc_c_batch.so'
+        output = generated / f'lib{name}_c_batch.so'
         command = [
             'cc', '-O2', '-std=c11', '-fPIC', '-shared',
+            *(['-DAAC_MPCC_SOFT'] if name == 'slash_mpcc_soft' else []),
             '-I' + str(generated),
             '-I' + str(acados),
             '-I' + str(acados / 'interfaces'),
@@ -26,7 +30,7 @@ class CBatch:
             '-I' + str(acados / 'external' / 'blasfeo' / 'include'),
             '-I' + str(acados / 'external' / 'hpipm' / 'include'),
             str(Path(__file__).with_name('c_batch_bridge.c')),
-            '-L' + str(generated), '-lacados_ocp_solver_slash_mpcc',
+            '-L' + str(generated), f'-lacados_ocp_solver_{name}',
             '-L' + str(acados / 'lib'), '-lacados',
             '-Wl,-rpath,$ORIGIN', '-Wl,-rpath,' + str(acados / 'lib'),
             '-o', str(output),
@@ -50,8 +54,7 @@ class CBatch:
             np.ascontiguousarray(a, dtype=np.float64)
             for a in (x_guess, u_guess, parameters, lower_h, upper_h)
         ]
-        nx = int(self.solver.ocp.model.x.numel())
-        expected = [(n + 1, nx), (n, 3), (n + 1, 4), (n + 1,), (n + 1,)]
+        expected = [(n + 1, self.nx), (n, self.nu), (n + 1, self.np), (n + 1,), (n + 1,)]
         if [a.shape for a in arrays] != expected:
             raise ValueError('C batch input dimensions do not match the generated solver')
         x_out = np.empty_like(arrays[0])
